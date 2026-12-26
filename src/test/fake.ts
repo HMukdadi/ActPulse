@@ -15,7 +15,7 @@ export function view(run: Partial<Run> = {}, extra: Partial<RunView> = {}): RunV
     updatedAt: new Date(Date.now() - 120_000).toISOString(),
     ...run,
   };
-  return { run: full, needsYou: false, streak: { count: 0, capped: false }, failedStep: null, belled: false, slow: false, ...extra };
+  return { run: full, needsYou: false, streak: { count: 0, capped: false }, failedStep: null, refused: null, belled: false, slow: false, ...extra };
 }
 
 export const failed = (run: Partial<Run> = {}, extra: Partial<RunView> = {}) =>

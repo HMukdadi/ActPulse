@@ -98,6 +98,19 @@ impl RunDto {
     }
 }
 
+/// What only the answer about a single pull request has.
+#[derive(Deserialize)]
+pub struct Mergeable {
+    mergeable_state: Option<String>,
+}
+
+impl Mergeable {
+    /// "unknown" while GitHub is still working it out.
+    pub fn is_clean(&self) -> bool {
+        self.mergeable_state.as_deref() == Some("clean")
+    }
+}
+
 #[derive(Deserialize)]
 pub struct PullDto {
     number: u64,
@@ -157,6 +170,8 @@ pub struct UsageReport {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageLine {
+    #[serde(default)]
+    date: String,
     product: String,
     sku: String,
     unit_type: String,
@@ -169,7 +184,7 @@ pub struct UsageLine {
 
 impl From<UsageLine> for UsageItem {
     fn from(line: UsageLine) -> UsageItem {
-        UsageItem { product: line.product, sku: line.sku, unit: line.unit_type, quantity: line.quantity, gross_amount: line.gross_amount, net_amount: line.net_amount, repo: line.repository_name }
+        UsageItem { product: line.product, sku: line.sku, day: line.date.get(..10).and_then(|day| day.parse().ok()), unit: line.unit_type, quantity: line.quantity, gross_amount: line.gross_amount, net_amount: line.net_amount, repo: line.repository_name }
     }
 }
 
@@ -281,6 +296,8 @@ pub struct JobDto {
     id: u64,
     name: String,
     conclusion: Option<String>,
+    /// 0 or missing until a machine took the job.
+    runner_id: Option<u64>,
     #[serde(default)]
     steps: Vec<Step>,
 }
@@ -289,6 +306,18 @@ pub struct JobDto {
 struct Step {
     name: String,
     conclusion: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Annotation {
+    annotation_level: Option<String>,
+    message: Option<String>,
+}
+
+impl Annotation {
+    pub fn failure(self) -> Option<String> {
+        self.message.filter(|_| self.annotation_level.as_deref() == Some("failure"))
+    }
 }
 
 fn is_failure(value: Option<&str>) -> bool {
@@ -300,6 +329,7 @@ impl From<JobDto> for Job {
         Job {
             id: job.id,
             failed: is_failure(job.conclusion.as_deref()),
+            ran: !job.steps.is_empty() || job.runner_id.unwrap_or_default() != 0,
             failed_step: job.steps.into_iter().find(|s| is_failure(s.conclusion.as_deref())).map(|s| s.name),
             name: job.name,
         }

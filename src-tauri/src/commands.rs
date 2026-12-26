@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use crate::domain::settings::Theme;
+use crate::ready_watch::ReadyWatch;
 use crate::shell::window::apply_theme;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
@@ -41,6 +42,7 @@ pub enum View {
     /// `problem`: why a re-run asked for did not start.
     Run { run: RunKey, problem: Option<String> },
     Insights,
+    Pulls,
 }
 
 pub struct AppState {
@@ -48,6 +50,7 @@ pub struct AppState {
     pub source: Arc<dyn RunSource>,
     pub starter: Arc<dyn WorkflowStarter>,
     pub pulls: Arc<dyn PullSource>,
+    pub ready: Arc<ReadyWatch>,
     pub usage: Arc<dyn UsageSource>,
     pub runners: Arc<dyn RunnerSource>,
     pub history: Arc<dyn HistorySource>,
@@ -349,24 +352,17 @@ pub fn dismiss(state: State<'_, AppState>, run_id: u64, attempt: u32) -> Result<
 #[tauri::command]
 pub fn ring_when_done(app: AppHandle, state: State<'_, AppState>, repo: String, run_id: u64, on: bool) -> Result<(), String> {
     state.settings.update(&mut |s| s.bells.set(run_id, &repo, on)).map_err(text_of)?;
-    show_again(&app, &state);
+    // At once, not after the next round of GitHub answers.
+    crate::show(&app, None);
     Ok(())
-}
-
-/// Shows a changed setting at once, not after the next round of GitHub answers.
-fn show_again(app: &AppHandle, state: &AppState) {
-    // The lock is let go first.
-    let shown = state.latest.lock().unwrap().clone();
-    if let Some(snapshot) = shown {
-        crate::publish(app, &snapshot);
-    }
 }
 
 /// Holds notifications back until then; None lets them through again.
 #[tauri::command]
 pub fn pause_notifications(app: AppHandle, state: State<'_, AppState>, until: Option<DateTime<Utc>>) -> Result<(), String> {
     state.settings.update(&mut |s| s.paused_until = until).map_err(text_of)?;
-    show_again(&app, &state);
+    // At once, not after the next round of GitHub answers.
+    crate::show(&app, None);
     state.wake.notify_one();
     Ok(())
 }
@@ -375,14 +371,18 @@ pub fn pause_notifications(app: AppHandle, state: State<'_, AppState>, until: Op
 #[tauri::command]
 pub async fn list_pulls(state: State<'_, AppState>) -> Result<Pulls, String> {
     let watched = state.settings.load().watched;
-    Ok(pulls::gather(state.pulls.as_ref(), &watched).await)
+    let mut found = pulls::gather(state.pulls.as_ref(), &watched).await;
+    for row in &mut found.rows {
+        row.ready = state.ready.is_ready(&row.pull);
+    }
+    Ok(found)
 }
 
 #[tauri::command]
 pub async fn list_minutes(state: State<'_, AppState>) -> Result<MinutesReport, String> {
     let settings = state.settings.load();
     let now = Utc::now();
-    let (accounts, offline) = usage::gather(state.usage.as_ref(), settings.accounts(), now, &mut *state.last_minutes.lock().await).await;
+    let (accounts, offline) = usage::gather(state.usage.as_ref(), settings.accounts(), now, settings.included_dollars(), &mut *state.last_minutes.lock().await).await;
     Ok(MinutesReport { accounts, included: settings.included_dollars(), read_at: now, offline })
 }
 
@@ -615,7 +615,10 @@ mod tests {
             unreachable!()
         }
         async fn jobs(&self, _: &str, _: u64) -> Result<Vec<Job>, ApiError> {
-            Ok((1..=3).map(|id| Job { id, name: format!("job {id}"), failed: false, failed_step: None }).collect())
+            Ok((1..=3).map(|id| Job { id, name: format!("job {id}"), failed: false, failed_step: None, ran: true }).collect())
+        }
+        async fn refusal(&self, _: &str, _: u64) -> Result<Option<String>, ApiError> {
+            unreachable!()
         }
         async fn job_log(&self, _: &str, job_id: u64) -> Result<String, ApiError> {
             match job_id {
@@ -705,7 +708,10 @@ mod tests {
             unreachable!()
         }
         async fn jobs(&self, _: &str, _: u64) -> Result<Vec<Job>, ApiError> {
-            Ok((1..=2).map(|id| Job { id, name: format!("job {id}"), failed: true, failed_step: None }).collect())
+            Ok((1..=2).map(|id| Job { id, name: format!("job {id}"), failed: true, failed_step: None, ran: true }).collect())
+        }
+        async fn refusal(&self, _: &str, _: u64) -> Result<Option<String>, ApiError> {
+            unreachable!()
         }
         async fn job_log(&self, _: &str, job_id: u64) -> Result<String, ApiError> {
             self.0[job_id as usize - 1].clone()

@@ -40,6 +40,8 @@ pub trait RunSource: Send + Sync {
     async fn run(&self, repo: &str, run_id: u64) -> Result<Run, ApiError>;
     async fn jobs(&self, repo: &str, run_id: u64) -> Result<Vec<Job>, ApiError>;
     async fn job_log(&self, repo: &str, job_id: u64) -> Result<String, ApiError>;
+    /// What GitHub says about a job it did not start.
+    async fn refusal(&self, repo: &str, job_id: u64) -> Result<Option<String>, ApiError>;
 }
 
 #[async_trait]
@@ -81,6 +83,10 @@ pub trait PullSource: Send + Sync {
     async fn open_pulls(&self, repo: &str) -> Result<Vec<Pull>, ApiError>;
     /// Oldest first.
     async fn reviews(&self, repo: &str, number: u64) -> Result<Vec<Review>, ApiError>;
+    /// Whether GitHub sees nothing in the way of merging it.
+    async fn is_clean(&self, repo: &str, number: u64) -> Result<bool, ApiError>;
+    /// The runs of one commit.
+    async fn runs_of(&self, repo: &str, sha: &str) -> Result<Vec<Run>, ApiError>;
 }
 
 /// What GitHub bills an account for.
@@ -159,4 +165,8 @@ pub trait SettingsStore: Send + Sync {
     fn load(&self) -> Settings;
     /// Reads, changes and writes in one step, so concurrent changes are not lost.
     fn update(&self, change: &mut dyn FnMut(&mut Settings)) -> anyhow::Result<()>;
+    /// For what the app notes by itself: kept in memory if it cannot be written.
+    fn remember(&self, change: &mut dyn FnMut(&mut Settings)) {
+        let _ = self.update(change);
+    }
 }

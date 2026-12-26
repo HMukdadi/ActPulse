@@ -16,8 +16,10 @@ re-run it without opening the browser.
 - **A bell** on any running workflow, to be told when that run ends.
 - **Re-run, cancel or start** workflows from the app.
 - **Copy the error**, ready to paste into an AI coding assistant, or search and save the full log.
-- **Pull requests** in one list, with their checks and reviews.
-- **Insights**: this month's Actions usage, self-hosted runners, and how often each workflow fails.
+- **Did not start**: says when GitHub refused a run, for example because the spending limit is reached.
+- **Pull requests** in one list, with their checks and reviews, and a notification when one can be merged.
+- **Insights**: this month's Actions usage and what it is heading for, self-hosted runners, and how
+  often each workflow fails.
 - **Several GitHub accounts** at once, mute and quiet hours, light and dark mode.
 
 ## Screenshots
@@ -57,7 +59,7 @@ watched. Upgrading from 0.2.0 keeps your login and chosen repositories.
 - If the GitHub command line (`gh`) is signed in on this PC, press **Use <your login>**.
 - Otherwise paste a fine-grained token with the repository permissions **Actions: Read and write**
   and **Metadata: Read**. Add **Contents: Read** if you want to run workflows by hand, and
-  **Pull requests: Read-only** to list pull requests.
+  **Pull requests: Read-only** to list pull requests and be told when one can be merged.
 - For **Insights**, add the repository permission **Administration: Read-only** (runners) and the
   account permission **Plan: Read-only** (minutes). With `gh`, minutes need
   `gh auth refresh -h github.com -s user`, which also lets that sign-in change your profile.
@@ -68,12 +70,12 @@ Then choose the repositories to watch.
 
 - It talks only to GitHub: your repository list, their workflow runs and jobs, and job logs when
   you ask for them. To run a workflow by hand it also reads the workflow files, branches and
-  environments. For the pull request view it reads open pull requests and their reviews. It sends only re-run, cancel and run requests, when you ask. **Save** writes a log
-  to your Downloads folder.
+  environments. It reads open pull requests, their reviews and whether they can be merged every
+  2 minutes, also while the window is closed. It sends only re-run, cancel and run requests, when you ask. **Save** writes a log to your Downloads folder.
 - A pasted token is kept in Windows Credential Manager. A `gh` login is read when needed and is
   never saved by this app.
 - Settings (watched repositories, mutes, quiet hours, what was already notified, unused
-  re-run button codes, runs with a bell) are a JSON file in
+  re-run button codes, runs with a bell, pull requests told of as ready) are a JSON file in
   `%APPDATA%\com.actionsmonitor.app\`. It contains no token.
 - **Copy** puts log text on your clipboard. GitHub hides saved secrets in logs, but check for
   private names or data before pasting it elsewhere.
@@ -82,8 +84,12 @@ Then choose the repositories to watch.
 
 The side bar has **Needs you**, **All activity** and **Running now**, then your repositories and
 **Add repositories**. **Pull requests** lists the open ones with their checks (GitHub Actions only)
-and review state. At its foot, **Pause notifications** silences them for an hour or until
-8:00 in the morning; failures still appear in the app.
+and review state. One that can be merged now says **Ready to merge**, and you are told once for each
+new commit: its checks passed, it has no conflicts, it is no draft and nobody asked for changes. A
+pull request without any workflow run is not told of. ActPulse never merges.
+
+At the foot of the side bar, **Pause notifications** silences them for an hour or until 8:00 in the
+morning; failures still appear in the app.
 
 Click a notification to open the run it is about, or **Insights** for runners and the allowance. This
 also works later from the Windows notification list (`Win+N`), and it starts ActPulse if it was
@@ -98,6 +104,16 @@ The bell on a running workflow gives you one notification when that run ends, wh
 also for a muted repository. It waits while notifications are paused. A run that takes at least twice
 its usual time, and at least 10 minutes more, is reported once and marked **longer than usual**. With
 fewer than three passed runs to compare, that is after an hour. ActPulse never cancels a run by itself.
+
+**Did not start** marks a run that GitHub refused, for example because the spending limit is reached.
+There is no log then. The reason is shown when GitHub gives it to your sign-in. One cause gives one
+notification, until a workflow it stopped passes again. After a restart, only the runs that need you
+are looked into; older ones show as failed. Trends still count these runs as failures.
+
+**Insights** also says what the month is heading for: what is spent, plus the average of the last 7
+days for each day left. You are told once a month if that reaches your allowance. It is an estimate:
+it starts on the 5th, GitHub's figures can lag, and a busy week can give a warning that turns out
+not to be needed.
 
 **Insights** keeps its last figures while GitHub cannot be reached, and says when they are from.
 

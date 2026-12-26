@@ -4,6 +4,7 @@ use super::bells::Bells;
 use super::link::Codes;
 use super::model::RunKey;
 use super::quiet::QuietHours;
+use super::ready::PullKey;
 use super::runners::RunnerMemory;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,10 @@ pub struct Settings {
     pub included_dollars: Option<u32>,
     /// The allowance warnings already given, by account id.
     pub usage_warned: HashMap<String, Warned>,
+    /// The same for the forecast, which has no levels.
+    pub forecast_warned: HashMap<String, Warned>,
+    /// Pull requests told of as ready to merge.
+    pub told_ready: HashSet<PullKey>,
     pub runners_online: RunnerMemory,
     /// What a Re-run button needs to work, so that a web page cannot press it.
     pub rerun_codes: Codes,

@@ -9,11 +9,13 @@ pub struct JsonSettings {
     writing: Mutex<()>,
     /// The last settings read, for when the file is locked or cannot be opened.
     last: Mutex<Settings>,
+    /// Remembered changes that could not be written yet, with everything else.
+    unsaved: Mutex<Option<Settings>>,
 }
 
 impl JsonSettings {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, writing: Mutex::default(), last: Mutex::default() }
+        Self { path, writing: Mutex::default(), last: Mutex::default(), unsaved: Mutex::default() }
     }
 }
 
@@ -30,10 +32,43 @@ impl JsonSettings {
             Settings::default()
         }))
     }
+
+    /// `keep`: hold on to the change when it cannot be written.
+    fn change(&self, change: &mut dyn FnMut(&mut Settings), keep: bool) -> anyhow::Result<()> {
+        let _writing = self.writing.lock().unwrap();
+        // Never writes over a file it could not read.
+        let read = self.read()?;
+        let mut settings = self.unsaved.lock().unwrap().clone().unwrap_or(read);
+        change(&mut settings);
+        let written = self.write(&settings);
+        if written.is_ok() {
+            *self.unsaved.lock().unwrap() = None;
+        } else if keep {
+            *self.unsaved.lock().unwrap() = Some(settings.clone());
+        }
+        if written.is_ok() || keep {
+            *self.last.lock().unwrap() = settings;
+        }
+        written
+    }
+
+    fn write(&self, settings: &Settings) -> anyhow::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Write beside the file, then swap, so a crash cannot leave half a file.
+        let temp = self.path.with_extension("json.tmp");
+        std::fs::write(&temp, serde_json::to_vec_pretty(settings)?)?;
+        std::fs::rename(temp, &self.path)?;
+        Ok(())
+    }
 }
 
 impl SettingsStore for JsonSettings {
     fn load(&self) -> Settings {
+        if let Some(unsaved) = self.unsaved.lock().unwrap().clone() {
+            return unsaved;
+        }
         match self.read() {
             Ok(settings) => {
                 *self.last.lock().unwrap() = settings.clone();
@@ -44,19 +79,11 @@ impl SettingsStore for JsonSettings {
     }
 
     fn update(&self, change: &mut dyn FnMut(&mut Settings)) -> anyhow::Result<()> {
-        let _writing = self.writing.lock().unwrap();
-        // Never writes over a file it could not read.
-        let mut settings = self.read()?;
-        change(&mut settings);
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // Write beside the file, then swap, so a crash cannot leave half a file.
-        let temp = self.path.with_extension("json.tmp");
-        std::fs::write(&temp, serde_json::to_vec_pretty(&settings)?)?;
-        std::fs::rename(temp, &self.path)?;
-        *self.last.lock().unwrap() = settings;
-        Ok(())
+        self.change(change, false)
+    }
+
+    fn remember(&self, change: &mut dyn FnMut(&mut Settings)) {
+        let _ = self.change(change, true);
     }
 }
 
@@ -101,6 +128,39 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert_eq!(store.load().watched, ["me/app"]);
         assert!(store.update(&mut |s| s.autostart = true).is_err());
+        store.remember(&mut |s| s.autostart = true);
+        assert!(path.is_dir() && !store.load().autostart);
+    }
+
+    /// A folder where the new file is first written stops every write.
+    fn blocked(dir: &tempfile::TempDir) -> PathBuf {
+        let temp = dir.path().join("sub").join("settings.json.tmp");
+        std::fs::create_dir(&temp).unwrap();
+        temp
+    }
+
+    #[test]
+    fn what_is_remembered_survives_a_failed_write() {
+        let (dir, store) = store();
+        store.update(&mut |s| s.watched = vec!["me/app".into()]).unwrap();
+        let block = blocked(&dir);
+        store.remember(&mut |s| s.next_account = 7);
+        store.remember(&mut |s| s.signed_out = true);
+        assert_eq!((store.load().next_account, store.load().signed_out), (7, true));
+        // Written with the next change that can be.
+        std::fs::remove_dir(block).unwrap();
+        store.update(&mut |s| s.autostart = true).unwrap();
+        let again = JsonSettings::new(dir.path().join("sub").join("settings.json")).load();
+        assert_eq!((again.next_account, again.autostart, again.watched), (7, true, vec!["me/app".to_string()]));
+    }
+
+    #[test]
+    fn a_failed_update_changes_nothing() {
+        let (dir, store) = store();
+        store.update(&mut |s| s.watched = vec!["me/app".into()]).unwrap();
+        blocked(&dir);
+        assert!(store.update(&mut |s| s.autostart = true).is_err());
+        assert!(!store.load().autostart);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The slower checks behind Insights: runners that went away and minutes running out.
 use crate::domain::accounts::Account;
+use crate::domain::forecast::forecast;
 use crate::domain::link::Link;
 use crate::domain::quiet::silence;
 use crate::domain::resting::Resting;
@@ -7,6 +8,7 @@ use crate::domain::settings::{Settings, Warned};
 use crate::domain::usage::{due_warning, summarize};
 use crate::ports::{ApiError, Clock, Notice, Notifier, RunnerSource, SettingsStore, UsageSource};
 use chrono::Datelike;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,8 +62,7 @@ impl Watch {
             }
         }
         if memory != settings.runners_online {
-            // If this cannot be saved, the worst case is one repeated notice after a restart.
-            let _ = self.settings.update(&mut |s| s.runners_online = memory.clone());
+            self.settings.remember(&mut |s| s.runners_online = memory.clone());
         }
     }
 
@@ -94,21 +95,28 @@ impl Watch {
                 }
             };
             let used = summarize(&items).used_cents;
-            let warned = settings
-                .usage_warned
-                .get(&account.id)
-                .filter(|w| w.month == month && w.included == included)
-                .map_or(0, |w| w.level);
-            let Some(level) = due_warning(used, included, warned) else { continue };
-            self.tell(
-                format!("{level}% of your Actions allowance used"),
-                format!("{}: ${}.{:02} of ${included} this month.", account.login, used / 100, used % 100),
-            );
-            let given = Warned { month: month.clone(), level, included };
-            // If this cannot be saved, the worst case is one repeated warning.
-            let _ = self.settings.update(&mut |s| {
-                s.usage_warned.insert(account.id.clone(), given.clone());
-            });
+            let given = |to: &HashMap<String, Warned>| to.get(&account.id).filter(|w| w.month == month && w.included == included).map(|w| w.level);
+            let dollars = |cents: u64| format!("${}.{:02}", cents / 100, cents % 100);
+            let heading = forecast(&items, now.date_naive(), included).filter(|cents| *cents >= u64::from(included) * 100);
+            let warned = |level| Warned { month: month.clone(), level, included };
+            if let Some(level) = due_warning(used, included, given(&settings.usage_warned).unwrap_or(0)) {
+                self.tell(
+                    format!("{level}% of your Actions allowance used"),
+                    format!("{}: {} of ${included} this month.", account.login, dollars(used)),
+                );
+                self.settings.remember(&mut |s| {
+                    s.usage_warned.insert(account.id.clone(), warned(level));
+                });
+            // After a level was told the forecast has nothing to add.
+            } else if let Some(cents) = heading && given(&settings.usage_warned).is_none() && given(&settings.forecast_warned).is_none() {
+                self.tell(
+                    "Actions allowance may run out".into(),
+                    format!("{}: {} of ${included} spent, heading for about {} this month.", account.login, dollars(used), dollars(cents)),
+                );
+                self.settings.remember(&mut |s| {
+                    s.forecast_warned.insert(account.id.clone(), warned(0));
+                });
+            }
         }
         limited.unwrap_or(next)
     }

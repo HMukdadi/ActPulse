@@ -1,6 +1,7 @@
 use super::attention::decisive;
 use super::model::{Run, RunKey};
 use serde::{Deserialize, Serialize};
+use crate::domain::refused::Refusing;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -18,6 +19,7 @@ pub struct AlertLedger {
     pub failing: HashSet<(String, u64, String)>,
     /// Unfinished runs already reported as taking too long, with their repo.
     pub told_slow: HashSet<(String, RunKey)>,
+    pub refusing: Refusing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,17 @@ pub enum Alert {
     Recovered(RunKey),
     Recoveries { count: u32 },
     Summary { failed: u32 },
+}
+
+/// Failures that would alert now: the newest result of their branch, not told of before.
+pub fn newly_failed(ledger: &AlertLedger, runs: &[Run], mutes: &Mutes) -> Vec<Run> {
+    decisive(runs)
+        .into_values()
+        .map(|group| group[0])
+        .filter(|r| r.failed() == Some(true) && !ledger.notified_failures.contains(&r.key()))
+        .filter(|r| ledger.synced.contains(&r.repo) && !mutes.repos.contains(&r.repo) && !mutes.workflows.contains(&r.workflow_id))
+        .cloned()
+        .collect()
 }
 
 /// Keeps the ledger from growing forever; run ids only ever increase.

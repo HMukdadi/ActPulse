@@ -46,6 +46,8 @@ export function RunRow({ view, repos, now, solo, compact, onLogs, select }: Prop
       throw reason;
     }
   }, COPIED);
+  /** Then there is no log to read or copy. */
+  const refused = view.refused !== null;
   const streak = view.needsYou ? streakLabel(view.streak) : "";
 
   return (
@@ -56,10 +58,11 @@ export function RunRow({ view, repos, now, solo, compact, onLogs, select }: Prop
         <div className="ref" title={`${run.repo} ${run.branch}`}>
           {!solo && <span className="repo">{repoLabel(run.repo, repos)}</span>} <span className="br">{run.branch}</span>
         </div>
-        <div className="sub">
+        <div className={refused && !compact ? "sub whole" : "sub"} title={view.refused || undefined}>
           {run.workflow}
           {view.slow && <> · <span className="slow">longer than usual</span></>}
           {view.failedStep && <> · failed at <span className="step">{view.failedStep}</span></>}
+          {refused && ` · Did not start${view.refused && `: ${view.refused}`}`}
           {streak && ` · ${streak}`} · {run.actor} · {run.commitMessage}
         </div>
       </div>
@@ -75,10 +78,10 @@ export function RunRow({ view, repos, now, solo, compact, onLogs, select }: Prop
             )}
             </span>
         )}
-        {(status.kind !== "running" || view.needsYou) && !compact && (
+        {(status.kind !== "running" || view.needsYou) && !compact && !refused && (
           <button className="btn" data-a="logs" aria-label={`View logs for ${what}`} onClick={() => onLogs?.(view)}>Logs</button>
         )}
-        {(status.kind === "failed" || view.needsYou) && !compact && (
+        {(status.kind === "failed" || view.needsYou) && !compact && !refused && (
           <Menu
             label={`Copy error for ${what}`}
             items={[
@@ -91,9 +94,9 @@ export function RunRow({ view, repos, now, solo, compact, onLogs, select }: Prop
         )}
         {status.kind === "running" && !confirming && (
           <button
-            className="btn icon" aria-label={`Tell me when ${what} is done`} aria-pressed={view.belled} disabled={busy}
+            className="btn icon" aria-label={`Tell me when ${what} is done`} aria-pressed={view.belled} aria-disabled={busy}
             title={view.belled ? "You will be told when it is done" : "Tell me when it is done"}
-            onClick={() => act(() => api.ringWhenDone(run.repo, run.id, !view.belled))}
+            onClick={() => { if (!busy) void act(() => api.ringWhenDone(run.repo, run.id, !view.belled)); }}
           ><Icon name="bell" /></button>
         )}
         {status.kind === "running" && !confirming && (

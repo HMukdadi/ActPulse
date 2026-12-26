@@ -6,6 +6,7 @@ pub mod engine;
 pub mod github;
 pub mod notices;
 pub mod ports;
+pub mod ready_watch;
 pub mod settings;
 pub mod shell;
 pub mod watch;
@@ -22,6 +23,7 @@ use crate::commands::{AppState, View};
 use crate::engine::{refused, Connection, Engine, Snapshot};
 use crate::github::client::GitHubClient;
 use crate::ports::{AccountApi, RunSource, SettingsStore, TokenStore, TokenVault, WorkflowStarter};
+use crate::ready_watch::ReadyWatch;
 use crate::settings::JsonSettings;
 use crate::shell::links::{step, Inbox, Step};
 use crate::shell::notify::{spend_code, ToastNotifier};
@@ -34,6 +36,9 @@ use tokio::sync::Notify;
 const API: &str = "https://api.github.com";
 const HIDDEN: &str = "--tray";
 const RUNNERS_EVERY: Duration = Duration::from_secs(5 * 60);
+const PULLS_EVERY: Duration = Duration::from_secs(2 * 60);
+/// Until the check loop has carried over the accounts there is nothing to ask.
+const UNTIL_ACCOUNTS: Duration = Duration::from_secs(10);
 
 /// Whether to open the window at launch. A restart after an update repeats the old
 /// arguments, so `SHOW` wins over `HIDDEN`.
@@ -61,6 +66,7 @@ fn follow(app: &AppHandle, link: Link, started: bool) {
     match step(link, |run, code| spend_code(settings.as_ref(), run, code)) {
         Step::ShowWindow => show_main(app),
         Step::ShowInsights => ask(app, View::Insights),
+        Step::ShowPulls => ask(app, View::Pulls),
         Step::ShowRun(run) => ask(app, View::Run { run, problem: None }),
         Step::Rerun { repo, run } => {
             tauri::async_runtime::spawn(rerun(app.clone(), repo, run, started));
@@ -181,14 +187,16 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let on_click = Arc::new(move |link| arrive(&clicked, link));
     let notifier = Arc::new(ToastNotifier::new(app.config().identifier.clone(), settings.clone(), on_click));
     let watch = Watch::new(usage.clone(), runners.clone(), Arc::new(SystemClock), notifier.clone(), settings.clone());
+    let ready = Arc::new(ReadyWatch::new(pulls.clone(), Arc::new(SystemClock), notifier.clone(), settings.clone()));
     let engine = Arc::new(Engine::new(source.clone(), router.clone(), Arc::new(SystemClock), notifier, settings.clone()));
 
     let history: Arc<dyn HistorySource> = router.clone();
 
-    app.manage(AppState { engine, source, starter, pulls, usage, runners, history, trends: Default::default(), last_minutes: Default::default(), last_runners: Default::default(), accounts, router, settings, latest: Mutex::new(None), asked: Mutex::new(None), wake: Notify::new(), hurry_until: Mutex::new(None) });
+    app.manage(AppState { engine, source, starter, pulls, ready, usage, runners, history, trends: Default::default(), last_minutes: Default::default(), last_runners: Default::default(), accounts, router, settings, latest: Mutex::new(None), asked: Mutex::new(None), wake: Notify::new(), hurry_until: Mutex::new(None) });
     tray::create(app)?;
     tauri::async_runtime::spawn(check_forever(app.clone()));
     tauri::async_runtime::spawn(watch_forever(app.clone(), watch));
+    tauri::async_runtime::spawn(watch_pulls_forever(app.clone()));
     Ok(())
 }
 
@@ -226,7 +234,6 @@ async fn watch_forever(app: AppHandle, watch: Watch) {
     let state = app.state::<AppState>();
     let mut minutes_due: Option<Instant> = None;
     loop {
-        // Nothing to ask until the check loop has carried over the accounts.
         if state.settings.load().accounts.is_some() {
             watch.check_runners().await;
             if minutes_due.is_none_or(|due| Instant::now() >= due) {
@@ -234,22 +241,42 @@ async fn watch_forever(app: AppHandle, watch: Watch) {
                 minutes_due = Some(Instant::now() + wait);
             }
         }
-        let wait = if minutes_due.is_none() { Duration::from_secs(10) } else { RUNNERS_EVERY };
+        let wait = if minutes_due.is_none() { UNTIL_ACCOUNTS } else { RUNNERS_EVERY };
         tokio::time::sleep(wait).await;
     }
 }
 
-pub(crate) fn publish(app: &AppHandle, snapshot: &Snapshot) {
+async fn watch_pulls_forever(app: AppHandle) {
     let state = app.state::<AppState>();
-    let mut snapshot = snapshot.clone();
-    // Read now, so a check already under way cannot show a pause or a bell as it was when it began.
+    loop {
+        let known = state.settings.load().accounts.is_some();
+        if known {
+            state.ready.check().await;
+        }
+        tokio::time::sleep(if known { PULLS_EVERY } else { UNTIL_ACCOUNTS }).await;
+    }
+}
+
+fn publish(app: &AppHandle, snapshot: &Snapshot) {
+    let waiting = snapshot.runs.iter().filter(|r| r.needs_you).count();
+    // Never while the lock below is held: this waits for the main thread, which may want the lock.
+    tray::set_count(app, waiting, snapshot.watching());
+    show(app, Some(snapshot.clone()));
+}
+
+/// Shows this snapshot, or the last one again, with the pause and the bells as they are now.
+/// One lock for all of it, so that an older list or bell cannot come last.
+pub(crate) fn show(app: &AppHandle, newer: Option<Snapshot>) {
+    let state = app.state::<AppState>();
+    let mut latest = state.latest.lock().unwrap();
+    if newer.is_some() {
+        *latest = newer;
+    }
+    let Some(snapshot) = latest.as_mut() else { return };
     let settings = state.settings.load();
     snapshot.paused_until = settings.paused_until.filter(|until| *until > chrono::Utc::now());
     snapshot.mark_bells(&settings.bells);
-    let waiting = snapshot.runs.iter().filter(|r| r.needs_you).count();
-    tray::set_count(app, waiting, snapshot.watching());
-    *state.latest.lock().unwrap() = Some(snapshot.clone());
-    let _ = app.emit("snapshot-updated", snapshot);
+    let _ = app.emit("snapshot-updated", &*snapshot);
 }
 
 #[cfg(test)]
@@ -271,6 +298,7 @@ mod tests {
         let json = |view| serde_json::to_string(&view).unwrap();
         assert_eq!(json(commands::View::Run { run: (7, 2), problem: None }), r#"{"kind":"run","run":[7,2],"problem":null}"#);
         assert_eq!(json(commands::View::Insights), r#"{"kind":"insights"}"#);
+        assert_eq!(json(commands::View::Pulls), r#"{"kind":"pulls"}"#);
     }
 
     #[test]

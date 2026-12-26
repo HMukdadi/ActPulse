@@ -12,6 +12,7 @@ const CODES_KEPT: usize = 50;
 pub enum Link {
     Open,
     Insights,
+    Pulls,
     Run(RunKey),
     Rerun { repo: String, run: RunKey, code: String },
 }
@@ -25,6 +26,7 @@ impl Link {
         Some(match parts[..] {
             ["open"] => Link::Open,
             ["insights"] => Link::Insights,
+            ["pulls"] => Link::Pulls,
             ["run", id, attempt] => Link::Run(run_key(id, attempt)?),
             ["rerun", owner, name, id, attempt, code] if is_name(owner) && is_name(name) && !code.is_empty() => {
                 Link::Rerun { repo: format!("{owner}/{name}"), run: run_key(id, attempt)?, code: code.into() }
@@ -49,6 +51,7 @@ impl fmt::Display for Link {
         match self {
             Link::Open => write!(f, "open"),
             Link::Insights => write!(f, "insights"),
+            Link::Pulls => write!(f, "pulls"),
             Link::Run((id, attempt)) => write!(f, "run/{id}/{attempt}"),
             Link::Rerun { repo, run: (id, attempt), code } => write!(f, "rerun/{repo}/{id}/{attempt}/{code}"),
         }
@@ -94,6 +97,7 @@ mod tests {
         for (link, text) in [
             (Link::Open, "actpulse://open"),
             (Link::Insights, "actpulse://insights"),
+            (Link::Pulls, "actpulse://pulls"),
             (Link::Run((123, 2)), "actpulse://run/123/2"),
             (rerun("Me-1/my_app.js"), "actpulse://rerun/Me-1/my_app.js/7/2/0af9"),
         ] {

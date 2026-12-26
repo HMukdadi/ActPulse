@@ -1,9 +1,10 @@
 //! This month's Actions minutes and what they cost, added up from GitHub's billing lines.
 use crate::domain::accounts::{display_names, Account, Source};
+use crate::domain::forecast::forecast;
 use crate::domain::last::Last;
 use crate::engine::explain;
 use crate::ports::{ApiError, UsageSource};
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -11,6 +12,8 @@ use std::collections::HashMap;
 pub struct UsageItem {
     pub product: String,
     pub sku: String,
+    /// In UTC, as GitHub bills.
+    pub day: Option<NaiveDate>,
     pub unit: String,
     pub quantity: f64,
     /// Dollars before the allowance is taken off.
@@ -43,10 +46,15 @@ fn shares(sums: HashMap<&str, f64>) -> Vec<Share> {
     all
 }
 
+/// Storage and other products are no minutes.
+pub fn is_run_time(item: &UsageItem) -> bool {
+    item.product.eq_ignore_ascii_case("actions") && item.unit.eq_ignore_ascii_case("minutes")
+}
+
 pub fn summarize(items: &[UsageItem]) -> Minutes {
     let (mut total, mut used, mut billed) = (0.0, 0.0, 0.0);
     let (mut runners, mut repos) = (HashMap::new(), HashMap::new());
-    for item in items.iter().filter(|i| i.product.eq_ignore_ascii_case("actions") && i.unit.eq_ignore_ascii_case("minutes")) {
+    for item in items.iter().filter(|i| is_run_time(i)) {
         total += item.quantity;
         used += item.gross_amount;
         billed += item.net_amount;
@@ -78,11 +86,14 @@ pub fn permission_hint(source: &Source) -> String {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountMinutes {
     pub name: String,
     pub minutes: Option<Minutes>,
     /// When the minutes were read, if they are not from now.
     pub from: Option<DateTime<Utc>>,
+    /// What the month is heading for. Not given for old figures.
+    pub forecast_cents: Option<u64>,
     pub problem: Option<String>,
 }
 
@@ -99,7 +110,7 @@ pub struct MinutesReport {
 
 /// Each account's month so far, and whether there was no connection for some. One that cannot be
 /// read does not hide the others.
-pub async fn gather(source: &dyn UsageSource, accounts: &[Account], now: DateTime<Utc>, last: &mut Last<Minutes>) -> (Vec<AccountMinutes>, bool) {
+pub async fn gather(source: &dyn UsageSource, accounts: &[Account], now: DateTime<Utc>, included: u32, last: &mut Last<Minutes>) -> (Vec<AccountMinutes>, bool) {
     let names = display_names(accounts);
     let month = |at: DateTime<Utc>| (at.year(), at.month());
     last.retain(|id, at| month(at) == month(now) && accounts.iter().any(|a| a.id == id));
@@ -109,10 +120,12 @@ pub async fn gather(source: &dyn UsageSource, accounts: &[Account], now: DateTim
         let name = names[&account.id].clone();
         if account.login.is_empty() {
             let problem = Some("GitHub has not said which user this is yet.".to_string());
-            all.push(AccountMinutes { name, minutes: None, from: None, problem });
+            all.push(AccountMinutes { name, minutes: None, from: None, forecast_cents: None, problem });
             continue;
         }
-        let read = source.usage(account, now.year(), now.month()).await.map(|items| summarize(&items));
+        let items = source.usage(account, now.year(), now.month()).await;
+        let forecast_cents = items.as_ref().ok().and_then(|items| forecast(items, now.date_naive(), included));
+        let read = items.map(|items| summarize(&items));
         let answer = last.answer(&account.id, read, now);
         offline |= answer.error == Some(ApiError::Offline);
         let problem = answer.error.map(|error| match error {
@@ -120,7 +133,7 @@ pub async fn gather(source: &dyn UsageSource, accounts: &[Account], now: DateTim
             ApiError::Forbidden | ApiError::NotFound => permission_hint(&account.source),
             other => explain(other),
         });
-        all.push(AccountMinutes { name, minutes: answer.data, from: answer.from, problem });
+        all.push(AccountMinutes { name, minutes: answer.data, from: answer.from, forecast_cents, problem });
     }
     (all, offline)
 }
@@ -130,7 +143,7 @@ mod tests {
     use super::*;
 
     fn item(product: &str, sku: &str, unit: &str, quantity: f64, repo: &str) -> UsageItem {
-        UsageItem { product: product.into(), sku: sku.into(), unit: unit.into(), quantity, gross_amount: quantity * 0.006, net_amount: 0.0, repo: Some(repo.into()) }
+        UsageItem { product: product.into(), sku: sku.into(), day: chrono::NaiveDate::from_ymd_opt(2026, 12, 20), unit: unit.into(), quantity, gross_amount: quantity * 0.006, net_amount: 0.0, repo: Some(repo.into()) }
     }
     fn share(name: &str, minutes: u64) -> Share {
         Share { name: name.into(), minutes }
@@ -208,9 +221,11 @@ mod tests {
     #[tokio::test]
     async fn an_account_that_cannot_be_read_says_why() {
         let now = "2026-12-23T10:00:00Z".parse().unwrap();
-        let (got, no_connection) = gather(&Fake::default(), &[account("a1", "me"), account("a2", "work"), account("a3", "")], now, &mut Last::default()).await;
+        let (got, no_connection) = gather(&Fake::default(), &[account("a1", "me"), account("a2", "work"), account("a3", "")], now, 12, &mut Last::default()).await;
         assert!(!no_connection);
         assert_eq!(got[0].minutes.as_ref().unwrap().total, 5);
+        // 3 cents in the last 7 days, and 9 days left.
+        assert_eq!((got[0].forecast_cents, got[1].forecast_cents), (Some(7), None));
         assert!(got[1].problem.as_ref().unwrap().contains("gh auth refresh"));
         assert_eq!(got[2].problem.as_deref(), Some("GitHub has not said which user this is yet."));
     }
@@ -219,15 +234,15 @@ mod tests {
     async fn usage_stays_without_a_connection_until_the_month_ends() {
         let day = |text: &str| -> DateTime<Utc> { text.parse().unwrap() };
         let (mut last, me) = (Last::default(), [account("a1", "me")]);
-        gather(&Fake::default(), &me, day("2026-12-31T23:00:00Z"), &mut last).await;
+        gather(&Fake::default(), &me, day("2026-12-31T23:00:00Z"), 12, &mut last).await;
         let offline = Fake { offline: true };
-        let (later, no_connection) = gather(&offline, &me, day("2026-12-31T23:30:00Z"), &mut last).await;
+        let (later, no_connection) = gather(&offline, &me, day("2026-12-31T23:30:00Z"), 12, &mut last).await;
         assert_eq!(later[0].minutes.as_ref().unwrap().total, 5);
-        assert!(no_connection);
+        assert!(no_connection && later[0].forecast_cents.is_none());
         assert_eq!(later[0].from, Some(day("2026-12-31T23:00:00Z")));
         assert_eq!(later[0].problem.as_deref(), Some("No connection to GitHub."));
         // Another month: December is not shown as January.
-        let (january, _) = gather(&offline, &me, day("2027-01-01T00:30:00Z"), &mut last).await;
+        let (january, _) = gather(&offline, &me, day("2027-01-01T00:30:00Z"), 12, &mut last).await;
         assert!(january[0].minutes.is_none() && january[0].from.is_none());
     }
 }

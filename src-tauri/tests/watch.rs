@@ -1,17 +1,19 @@
 use actions_monitor_lib::domain::accounts::{Account, Source};
 use actions_monitor_lib::domain::link::Link;
 use actions_monitor_lib::domain::runners::Runner;
-use actions_monitor_lib::domain::settings::Settings;
+use actions_monitor_lib::domain::settings::{Settings, Warned};
 use actions_monitor_lib::domain::usage::UsageItem;
 use actions_monitor_lib::ports::*;
 use actions_monitor_lib::watch::Watch;
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct GitHub {
     minutes: Mutex<f64>,
+    /// Dollars spent on days of the month asked for.
+    days: Mutex<Vec<(u32, f64)>>,
     /// Dollars a minute.
     price: Mutex<f64>,
     usage_error: Mutex<Option<ApiError>>,
@@ -24,7 +26,7 @@ struct GitHub {
 
 #[async_trait]
 impl UsageSource for GitHub {
-    async fn usage(&self, account: &Account, _: i32, _: u32) -> Result<Vec<UsageItem>, ApiError> {
+    async fn usage(&self, account: &Account, year: i32, month: u32) -> Result<Vec<UsageItem>, ApiError> {
         *self.asked.lock().unwrap() += 1;
         if account.login == "away" {
             return Err(ApiError::Offline);
@@ -33,10 +35,12 @@ impl UsageSource for GitHub {
             return Err(error);
         }
         let quantity = *self.minutes.lock().unwrap();
-        Ok(vec![UsageItem {
-            product: "actions".into(), sku: "Actions Linux".into(), unit: "Minutes".into(),
-            quantity, gross_amount: quantity * *self.price.lock().unwrap(), net_amount: 0.0, repo: None,
-        }])
+        let line = |day, quantity, gross_amount| UsageItem {
+            product: "actions".into(), sku: "Actions Linux".into(), unit: "Minutes".into(), day: NaiveDate::from_ymd_opt(year, month, day),
+            quantity, gross_amount, net_amount: 0.0, repo: None,
+        };
+        let first = line(1, quantity, quantity * *self.price.lock().unwrap());
+        Ok(self.days.lock().unwrap().iter().map(|(day, dollars)| line(*day, 1.0, *dollars)).chain([first]).collect())
     }
 }
 
@@ -276,4 +280,79 @@ async fn a_wrong_clock_never_waits_more_than_an_hour() {
     let w = world("me");
     w.fail_usage(ApiError::RateLimited { reset: w.clock.now() + Duration::hours(5) });
     assert_eq!(w.wait().await, 60);
+}
+
+const HEADING: &str = "Actions allowance may run out";
+
+/// 23 December: $7 in the last week, so about $16 by the end of the month.
+fn busy_week() -> World {
+    let w = world("me");
+    *w.github.days.lock().unwrap() = (16..=22).map(|day| (day, 1.0)).collect();
+    w
+}
+
+#[tokio::test]
+async fn warns_once_a_month_before_it_runs_out() {
+    let w = busy_week();
+    w.watch.check_minutes().await;
+    w.watch.check_minutes().await;
+    {
+        let told = w.toasts.0.lock().unwrap();
+        assert_eq!((told.len(), told[0].title.as_str(), &told[0].open), (1, HEADING, &Link::Insights));
+        assert_eq!(told[0].body, "me: $7.00 of $12 spent, heading for about $16.00 this month.");
+    }
+    w.titles();
+    *w.clock.0.lock().unwrap() += Duration::days(31);
+    w.watch.check_minutes().await;
+    assert_eq!(w.titles(), [HEADING]);
+}
+
+#[tokio::test]
+async fn a_quiet_week_does_not_warn() {
+    let w = busy_week();
+    w.set(|s| s.included_dollars = Some(17));
+    w.watch.check_minutes().await;
+    assert!(w.titles().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_allowance_can_warn_again() {
+    let w = busy_week();
+    w.watch.check_minutes().await;
+    w.set(|s| s.included_dollars = Some(14));
+    w.watch.check_minutes().await;
+    assert_eq!(w.titles(), [HEADING, HEADING]);
+}
+
+#[tokio::test]
+async fn one_notification_when_a_level_is_due_too() {
+    let w = busy_week();
+    w.github.days.lock().unwrap().push((22, 3.0));
+    w.watch.check_minutes().await;
+    // Nor an hour later: running low was already told.
+    w.watch.check_minutes().await;
+    assert_eq!(w.titles(), ["80% of your Actions allowance used"]);
+}
+
+#[tokio::test]
+async fn no_forecast_while_paused() {
+    let w = busy_week();
+    let until = w.clock.now() + Duration::hours(1);
+    w.set(|s| s.paused_until = Some(until));
+    w.watch.check_minutes().await;
+    assert!(w.titles().is_empty());
+    *w.clock.0.lock().unwrap() += Duration::hours(2);
+    w.watch.check_minutes().await;
+    assert_eq!(w.titles(), [HEADING]);
+}
+
+#[tokio::test]
+async fn a_level_told_before_the_update_is_enough() {
+    let w = busy_week();
+    w.set(|s| {
+        s.usage_warned.insert("a1".into(), Warned { month: "2026-12".into(), level: 80, included: 12 });
+    });
+    w.github.days.lock().unwrap().push((22, 3.0));
+    w.watch.check_minutes().await;
+    assert!(w.titles().is_empty());
 }

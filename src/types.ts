@@ -28,6 +28,8 @@ export interface RunView {
   needsYou: boolean;
   streak: { count: number; capped: boolean };
   failedStep: string | null;
+  /** GitHub never started it: the reason, or "" when that is not known. */
+  refused: string | null;
   /** The user asked to be told when it ends. */
   belled: boolean;
   /** It takes much longer than usual. */
@@ -73,6 +75,8 @@ export interface PullRow {
   url: string;
   updatedAt: string;
   review: "approved" | "changesRequested" | "notReviewed";
+  /** It could be merged at the last look. */
+  ready: boolean;
 }
 
 /** The open pull requests, and the repositories that could not be read. */
@@ -98,7 +102,11 @@ export interface Minutes {
 
 export interface MinutesReport {
   /** `from` is when the minutes were read, if they are not from now. */
-  accounts: { name: string; minutes: Minutes | null; from: string | null; problem: string | null }[];
+  accounts: {
+    name: string; minutes: Minutes | null; from: string | null; problem: string | null;
+    /** What the month is heading for; null when there is too little to go by. */
+    forecastCents: number | null;
+  }[];
   /** Dollars a month. */
   included: number;
   /** Some could not be asked because there was no connection. */
@@ -167,6 +175,6 @@ export interface Startable {
 }
 
 /** What a clicked notification asks to see. */
-export type View = { kind: "run"; run: RunKey; problem: string | null } | { kind: "insights" };
+export type View = { kind: "run"; run: RunKey; problem: string | null } | { kind: "insights" } | { kind: "pulls" };
 
 export type RunKey = [runId: number, attempt: number];

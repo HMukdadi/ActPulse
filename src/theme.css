@@ -31,7 +31,7 @@ button, input, select { font: inherit; color: inherit; }
 :root { accent-color: var(--focus); caret-color: var(--focus); scrollbar-width: thin; scrollbar-color: var(--scroll) transparent; }
 ::selection { background: #5b7ee5; color: #fff; }
 button { cursor: pointer; }
-button:disabled { opacity: .6; cursor: default; }
+button:disabled, button[aria-disabled="true"] { opacity: .6; cursor: default; }
 ul { list-style: none; }
 svg { display: block; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
@@ -97,6 +97,8 @@ svg { display: block; }
 .ref .br { color: var(--muted); }
 .ref .br:first-of-type:last-child { color: var(--text); font-weight: 600; }
 .sub { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+/* The reason a run did not start is what the row is for, so it is never cut. */
+.sub.whole { white-space: normal; }
 .sub .step { color: var(--text); }
 .sub .slow { color: var(--run); }
 .ref .name { font-family: system-ui, sans-serif; font-weight: 600; margin-left: 4px; }
@@ -107,7 +109,7 @@ svg { display: block; }
 .note.err { color: var(--fail); }
 .note.ok, .copied { color: var(--pass); font-weight: 600; }
 .btn { height: 30px; padding: 0 13px; border-radius: 9px; border: 1px solid var(--btn-line); background: var(--btn); font-size: 13px; white-space: nowrap; transition: background .15s; }
-.btn:hover:not(:disabled) { background: var(--btn-hover); }
+.btn:hover:not(:disabled, [aria-disabled="true"]) { background: var(--btn-hover); }
 .btn.solid { background: var(--solid); color: var(--solid-ink); border-color: var(--solid); font-weight: 600; }
 .btn.solid:hover:not(:disabled) { background: var(--solid-hover); }
 .btn.stop { color: var(--stop); }

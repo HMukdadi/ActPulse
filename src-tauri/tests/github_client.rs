@@ -106,12 +106,30 @@ async fn jobs_report_the_failed_step() {
     Mock::given(path("/repos/me/app/actions/runs/7/jobs")).respond_with(ResponseTemplate::new(200).set_body_json(json!({ "jobs": [
         { "id": 1, "name": "test", "conclusion": "failure", "steps": [
             { "name": "Set up", "conclusion": "success" }, { "name": "Run tests", "conclusion": "failure" }] },
-        { "id": 2, "name": "lint", "conclusion": "success", "steps": [] }
+        { "id": 2, "name": "lint", "conclusion": "success", "steps": [] },
+        { "id": 3, "name": "refused", "conclusion": "failure", "runner_id": 0, "steps": [] },
+        { "id": 4, "name": "lost", "conclusion": "failure", "runner_id": 21, "steps": [] }
     ]}))).mount(&server).await;
     assert_eq!(client(&server).jobs("me/app", 7).await.unwrap(), vec![
-        Job { id: 1, name: "test".into(), failed: true, failed_step: Some("Run tests".into()) },
-        Job { id: 2, name: "lint".into(), failed: false, failed_step: None },
+        Job { id: 1, name: "test".into(), failed: true, failed_step: Some("Run tests".into()), ran: true },
+        Job { id: 2, name: "lint".into(), failed: false, failed_step: None, ran: false },
+        Job { id: 3, name: "refused".into(), failed: true, failed_step: None, ran: false },
+        Job { id: 4, name: "lost".into(), failed: true, failed_step: None, ran: true },
     ]);
+}
+
+#[tokio::test]
+async fn reads_why_a_job_was_refused() {
+    let server = MockServer::start().await;
+    let answer = |id: u64, body| Mock::given(path(format!("/repos/me/app/check-runs/{id}/annotations"))).respond_with(ResponseTemplate::new(200).set_body_json(body));
+    answer(1, json!([
+        { "annotation_level": "warning", "message": "Node 16 is old" },
+        { "annotation_level": "failure", "message": "The job was not started" }
+    ])).mount(&server).await;
+    answer(2, json!([])).mount(&server).await;
+    let c = client(&server);
+    assert_eq!(c.refusal("me/app", 1).await.unwrap().as_deref(), Some("The job was not started"));
+    assert_eq!(c.refusal("me/app", 2).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -388,7 +406,7 @@ async fn reads_this_months_usage() {
     let account = Account { id: "a1".into(), login: "me".into(), source: Source::Token };
     let got = client(&server).usage(&account, 2026, 12).await.unwrap();
     assert_eq!((got[0].quantity, got[0].gross_amount, got[0].net_amount, got[0].unit.as_str()), (12.0, 0.75, 0.5, "Minutes"));
-    assert_eq!(got[0].repo.as_deref(), Some("app"));
+    assert_eq!((got[0].repo.as_deref(), got[0].day), (Some("app"), chrono::NaiveDate::from_ymd_opt(2026, 12, 1)));
 }
 
 #[tokio::test]
@@ -418,4 +436,28 @@ async fn history_reads_pages_since_a_date_up_to_a_limit() {
     let since = chrono::NaiveDate::from_ymd_opt(2026, 11, 23).unwrap();
     let got = client(&server).history("me/app", since).await.unwrap();
     assert_eq!((got.runs.len(), got.capped), (10, true));
+}
+
+#[tokio::test]
+async fn only_clean_is_clean() {
+    for (state, clean) in [("clean", true), ("dirty", false), ("blocked", false), ("behind", false), ("unstable", false), ("unknown", false)] {
+        let server = MockServer::start().await;
+        Mock::given(path("/repos/me/app/pulls/12"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "number": 12, "mergeable": null, "mergeable_state": state })))
+            .mount(&server).await;
+        assert_eq!(client(&server).is_clean("me/app", 12).await, Ok(clean), "{state}");
+    }
+}
+
+#[tokio::test]
+async fn reads_the_runs_of_a_commit() {
+    let server = MockServer::start().await;
+    Mock::given(path("/repos/me/app/actions/runs")).and(query_param("head_sha", "abc123")).and(query_param("per_page", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "workflow_runs": [{
+            "id": 7, "workflow_id": 1, "html_url": "u", "status": "completed", "conclusion": "success",
+            "created_at": "2026-12-22T10:00:00Z", "updated_at": "2026-12-22T10:05:00Z"
+        }]})))
+        .mount(&server).await;
+    let got = client(&server).runs_of("me/app", "abc123").await.unwrap();
+    assert_eq!((got.len(), got[0].id, got[0].failed()), (1, 7, Some(false)));
 }

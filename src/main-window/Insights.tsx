@@ -68,12 +68,13 @@ function Used({ cents, included }: { cents: number; included: number }) {
 function MinutesCards({ report, now }: { report: MinutesReport; now: number }) {
   return (
     <>
-      {report.accounts.map(({ name, minutes, from, problem }) => (
+      {report.accounts.map(({ name, minutes, from, forecastCents, problem }) => (
         <div className="card" key={name}>
           <div className="item">
             <span className="what">
               <b>{name}</b>
               {problem && <span>{from ? `From ${clock(from, now)}: ${problem}` : problem}</span>}
+              {forecastCents !== null && <span>Heading for about {dollars(forecastCents)} of ${count(report.included)} this month</span>}
               {minutes && <span>{count(minutes.total)} {minutes.total === 1 ? "minute" : "minutes"}</span>}
               {minutes && minutes.byRepo.length > 0 && <span>{minutes.byRepo.map((s) => `${s.name} ${count(s.minutes)}`).join(" · ")}</span>}
               {minutes && minutes.byRunner.length > 0 && <span>{minutes.byRunner.map((s) => `${s.name} ${count(s.minutes)}`).join(" · ")}</span>}

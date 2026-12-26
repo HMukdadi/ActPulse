@@ -109,4 +109,6 @@ pub struct Job {
     pub name: String,
     pub failed: bool,
     pub failed_step: Option<String>,
+    /// A machine took it, or it got as far as a first step.
+    pub ran: bool,
 }

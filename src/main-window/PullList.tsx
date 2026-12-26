@@ -8,6 +8,7 @@ import { useAction } from "./useAction";
 const checks = {
   passed: ["Checks passed", "passed"], failed: ["Checks failed", "failed"],
   running: ["Checks running", "running"], none: ["No checks", "other"],
+  ready: ["Ready to merge", "passed"],
   unread: ["Checks not read yet", "other"],
 } as const;
 const reviews = { approved: "Approved", changesRequested: "Changes requested", notReviewed: "Not reviewed" };
@@ -50,7 +51,9 @@ export function PullList({ pulls, error, snapshot, watched, now }: Props) {
 function Row({ row, state, label, now }: { row: PullRow; state: Checks | "unread"; label: string; now: number }) {
   const api = useApi();
   const { busy, error, act } = useAction();
-  const [check, kind] = checks[state];
+  // The runs and the review on screen may be newer than the last look.
+  const ready = row.ready && !row.draft && row.review !== "changesRequested" && state !== "failed" && state !== "running";
+  const [check, kind] = ready ? checks.ready : checks[state];
   return (
     <li className={`row compact${state === "failed" ? " failed" : ""}`}>
       <StatusIcon status={kind} label={check} />

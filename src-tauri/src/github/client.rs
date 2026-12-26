@@ -270,6 +270,12 @@ impl RunSource for GitHubClient {
         let response = self.request(Method::GET, &url, JSON)?.send().await.map_err(network_error)?;
         check(response)?.text().await.map_err(network_error)
     }
+
+    async fn refusal(&self, repo: &str, job_id: u64) -> Result<Option<String>, ApiError> {
+        // A job is also a check run, under the same number.
+        let page = self.get(&format!("{}/repos/{repo}/check-runs/{job_id}/annotations", self.base_url)).await?;
+        Ok(parse::<Vec<dto::Annotation>>(&page.body)?.into_iter().find_map(dto::Annotation::failure))
+    }
 }
 
 #[async_trait]
@@ -283,6 +289,16 @@ impl PullSource for GitHubClient {
     async fn reviews(&self, repo: &str, number: u64) -> Result<Vec<Review>, ApiError> {
         let first = format!("{}/repos/{repo}/pulls/{number}/reviews?per_page=100", self.base_url);
         Ok(self.every_page::<dto::ReviewDto>(first).await?.into_iter().map(Review::from).collect())
+    }
+
+    async fn is_clean(&self, repo: &str, number: u64) -> Result<bool, ApiError> {
+        let page = self.get(&format!("{}/repos/{repo}/pulls/{number}", self.base_url)).await?;
+        Ok(parse::<dto::Mergeable>(&page.body)?.is_clean())
+    }
+
+    async fn runs_of(&self, repo: &str, sha: &str) -> Result<Vec<Run>, ApiError> {
+        let page = self.get(&format!("{}/repos/{repo}/actions/runs?head_sha={sha}&per_page=100", self.base_url)).await?;
+        Ok(parse::<dto::Runs>(&page.body)?.workflow_runs.into_iter().map(|r| r.into_run(repo)).collect())
     }
 }
 

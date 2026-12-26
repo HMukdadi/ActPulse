@@ -35,6 +35,7 @@ impl Inbox {
 pub enum Step {
     ShowWindow,
     ShowInsights,
+    ShowPulls,
     ShowRun(RunKey),
     Rerun { repo: String, run: RunKey },
 }
@@ -44,6 +45,7 @@ pub fn step(link: Link, spend: impl FnOnce(RunKey, &str) -> bool) -> Step {
     match link {
         Link::Open => Step::ShowWindow,
         Link::Insights => Step::ShowInsights,
+        Link::Pulls => Step::ShowPulls,
         Link::Run(run) => Step::ShowRun(run),
         Link::Rerun { repo, run, code } if spend(run, &code) => Step::Rerun { repo, run },
         Link::Rerun { run, .. } => Step::ShowRun(run),
@@ -76,6 +78,7 @@ mod tests {
         let never = |_: RunKey, _: &str| -> bool { panic!("no code to spend") };
         assert_eq!(step(Link::Open, never), Step::ShowWindow);
         assert_eq!(step(Link::Insights, never), Step::ShowInsights);
+        assert_eq!(step(Link::Pulls, never), Step::ShowPulls);
         assert_eq!(step(Link::Run((7, 2)), never), Step::ShowRun((7, 2)));
     }
 }

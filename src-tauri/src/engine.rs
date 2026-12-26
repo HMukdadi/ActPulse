@@ -1,6 +1,6 @@
 //! One check of GitHub: fetch, decide what needs attention, alert, and say when to check again.
 use crate::domain::accounts::{display_names, Account};
-use crate::domain::alerts::plan_alerts;
+use crate::domain::alerts::{newly_failed, plan_alerts};
 use crate::domain::bells::Bells;
 use crate::domain::attention::{carried, failing_streak, needs_you, Streak};
 use crate::domain::link::Link;
@@ -8,6 +8,8 @@ use crate::domain::model::{Run, RunKey, RunStatus};
 use crate::domain::quiet::silence;
 use crate::github::router::NO_ACCOUNT;
 use crate::notices::{self, notice};
+use crate::domain::refused::{self, refused_job, Refused, Why};
+use crate::domain::resting::Resting;
 use crate::domain::schedule::next_delay;
 use crate::domain::settings::Settings;
 use crate::domain::slow::{prune, slow_runs, untold};
@@ -51,6 +53,8 @@ pub struct RunView {
     pub needs_you: bool,
     pub streak: Streak,
     pub failed_step: Option<String>,
+    /// GitHub never started it: the reason, or nothing when that is not known.
+    pub refused: Option<String>,
     /// The user asked to be told when it ends.
     pub belled: bool,
     /// It takes much longer than usual.
@@ -81,8 +85,8 @@ pub struct Snapshot {
 #[derive(Default)]
 struct Cache {
     runs: HashMap<String, Vec<Run>>,
-    /// Failing step of each run that needs you, so it is asked for only once.
-    steps: HashMap<RunKey, Option<String>>,
+    /// What the jobs of failed runs said, so they are asked for only once.
+    looks: HashMap<RunKey, Look>,
     health: HashMap<String, Health>,
     /// Why a repository did not answer, kept while its account is resting.
     errors: HashMap<String, String>,
@@ -90,6 +94,21 @@ struct Cache {
     slow: HashMap<String, HashSet<RunKey>>,
     /// When each run was last seen waiting for approval.
     waited: HashMap<RunKey, DateTime<Utc>>,
+}
+
+/// Why a run failed.
+#[derive(Clone, Default)]
+struct Look {
+    failed_step: Option<String>,
+    /// Set when GitHub did not start it.
+    refused: Option<Why>,
+}
+
+impl Look {
+    /// As `RunView::refused`.
+    fn refusal(&self) -> Option<String> {
+        self.refused.as_ref().map(|why| why.text().unwrap_or_default())
+    }
 }
 
 /// How checking one account is going.
@@ -139,6 +158,9 @@ impl Snapshot {
     }
 }
 
+/// Most failures looked into before telling of them, newest first.
+const LOOKS: usize = 30;
+
 pub struct Engine {
     source: Arc<dyn RunSource>,
     control: Arc<dyn RunControl>,
@@ -155,6 +177,17 @@ struct Fetch {
     /// Repos that answered, including ones with no runs yet.
     answered: Vec<String>,
     accounts: HashMap<String, Answered>,
+}
+
+/// What the bells led to during a check.
+#[derive(Default)]
+struct Rung {
+    /// Runs told of, so that they are not told of twice.
+    told: HashSet<RunKey>,
+    /// Those of them that GitHub never started.
+    refused: Vec<Refused>,
+    /// Ended runs that GitHub no longer lists, asked for by themselves.
+    looked_up: Vec<Run>,
 }
 
 impl Engine {
@@ -194,7 +227,7 @@ impl Engine {
         (snapshot, delay)
     }
 
-    /// One check, with the failing steps already known; `add_failed_steps` looks up the rest.
+    /// One check, with the reasons already known; `add_failed_steps` looks up the rest.
     pub async fn check(&self, forced: bool) -> (Snapshot, Duration) {
         let mut cache = self.cache.lock().await;
         let settings = self.settings.load();
@@ -214,8 +247,9 @@ impl Engine {
 
         let fetch = self.fetch(forced, watched, &settings.owners, accounts, &mut cache).await;
         self.tell_signed_out(accounts, &mut cache);
-        let told = self.ring(watched, &fetch).await;
-        self.alert(watched, &fetch, &told);
+        let rung = self.ring(watched, &fetch, &mut cache).await;
+        let refused = self.refusals(&fetch, &rung, &mut cache).await;
+        self.alert(watched, &fetch, rung, refused);
         self.tell_slow(watched, &fetch, &mut cache);
         let delay = self.delay(watched, &settings.owners, &fetch, &mut cache);
         (self.snapshot(fetch.connection, &cache), delay)
@@ -285,7 +319,7 @@ impl Engine {
         fetch
     }
 
-    /// Looks up the failing step of runs that need you. True when any name was added.
+    /// Looks up why the runs that need you failed. True when anything was added.
     pub async fn add_failed_steps(&self, snapshot: &mut Snapshot) -> bool {
         let mut cache = self.cache.lock().await;
         let mut added = false;
@@ -296,16 +330,64 @@ impl Engine {
                 .get(&view.run.repo)
                 .and_then(|id| cache.health.get(id))
                 .is_some_and(|health| health.problem.is_some());
-            if cache.steps.contains_key(&key) || troubled || snapshot.connection != Connection::Ok {
+            if cache.looks.contains_key(&key) || troubled || snapshot.connection != Connection::Ok {
                 continue;
             }
-            if let Ok(jobs) = self.source.jobs(&view.run.repo, view.run.id).await {
-                view.failed_step = jobs.into_iter().find_map(|j| j.failed_step);
-                added |= view.failed_step.is_some();
-                cache.steps.insert(key, view.failed_step.clone());
+            if let Ok(look) = self.look(&view.run, &mut cache).await {
+                view.refused = look.refusal();
+                view.failed_step = look.failed_step;
+                added |= view.failed_step.is_some() || view.refused.is_some();
             }
         }
         added
+    }
+
+    /// Why a failed run failed, asked for once unless GitHub could not answer.
+    async fn look(&self, run: &Run, cache: &mut Cache) -> Result<Look, ApiError> {
+        if let Some(known) = cache.looks.get(&run.key()) {
+            return Ok(known.clone());
+        }
+        let jobs = self.source.jobs(&run.repo, run.id).await?;
+        let (refused, answered) = match refused_job(&jobs) {
+            None => (None, true),
+            Some(job) => match self.source.refusal(&run.repo, job).await {
+                Ok(message) => (Some(Why::read(message.as_deref())), true),
+                // The token may not read it, now or later.
+                Err(ApiError::Forbidden | ApiError::NotFound | ApiError::Gone) => (Some(Why::Unknown), true),
+                Err(_) => (Some(Why::Unknown), false),
+            },
+        };
+        let look = Look { failed_step: jobs.into_iter().find_map(|j| j.failed_step), refused };
+        if answered {
+            cache.looks.insert(run.key(), look.clone());
+        }
+        Ok(look)
+    }
+
+    /// Which of the failures about to be told GitHub never started. One that cannot be looked
+    /// up is told of as a failure.
+    async fn refusals(&self, fetch: &Fetch, rung: &Rung, cache: &mut Cache) -> Vec<Refused> {
+        let settings = self.settings.load();
+        if self.silence(&settings).is_some() {
+            return Vec::new();
+        }
+        let runs: Vec<Run> = fetch.fresh.iter().chain(&rung.looked_up).cloned().collect();
+        let mut failed = newly_failed(&settings.ledger, &runs, &settings.mutes);
+        failed.retain(|r| !rung.told.contains(&r.key()));
+        failed.sort_by_key(|r| Reverse((r.started_at, r.id)));
+        let mut resting = Resting::new(&settings.owners);
+        let mut found = Vec::new();
+        for run in failed.into_iter().take(LOOKS) {
+            if resting.why(&run.repo).is_some() {
+                continue;
+            }
+            match self.look(&run, cache).await {
+                Ok(Look { refused: Some(why), .. }) => found.push(Refused { run, why }),
+                Ok(_) => {}
+                Err(error) => resting.note(&run.repo, &error),
+            }
+        }
+        found
     }
 
     /// Watching stopped without the user asking, which they would otherwise not notice.
@@ -327,35 +409,40 @@ impl Engine {
         }
     }
 
-    /// Tells of the belled runs that ended, and returns them so that they are not told of twice.
-    async fn ring(&self, watched: &[String], fetch: &Fetch) -> HashSet<RunKey> {
+    /// Tells of the belled runs that ended.
+    async fn ring(&self, watched: &[String], fetch: &Fetch, cache: &mut Cache) -> Rung {
         let settings = self.settings.load();
         if self.silence(&settings).is_some() {
-            return HashSet::new();
+            return Rung::default();
         }
         let mut bells = settings.bells.clone();
         bells.keep_only(watched);
-        let mut done: Vec<Run> = bells.ended(&fetch.fresh).into_iter().cloned().collect();
+        let mut looked_up = Vec::new();
         let mut gone = Vec::new();
         // GitHub lists only the newest runs, and this one may have ended while the PC was off.
         for (id, repo) in bells.unlisted(&fetch.answered, &fetch.fresh) {
             match self.source.run(&repo, id).await {
-                Ok(run) if run.status == RunStatus::Completed => done.push(run),
+                Ok(run) if run.status == RunStatus::Completed => looked_up.push(run),
                 Err(ApiError::NotFound | ApiError::Gone) => gone.push(id),
                 Ok(_) | Err(_) => {}
             }
         }
+        let done: Vec<&Run> = bells.ended(&fetch.fresh).into_iter().chain(&looked_up).collect();
         if !done.is_empty() || !gone.is_empty() || bells != settings.bells {
             let dealt_with: Vec<u64> = done.iter().map(|r| r.id).chain(gone).collect();
-            // Only these: another bell may have been pressed meanwhile. If this cannot be saved,
-            // the worst case is a repeated notification.
-            let _ = self.settings.update(&mut |s| {
+            // Only these: another bell may have been pressed meanwhile.
+            self.settings.remember(&mut |s| {
                 s.bells.keep_only(&s.watched);
                 dealt_with.iter().for_each(|id| s.bells.set(*id, "", false));
             });
         }
-        done.iter().for_each(|run| self.notifier.notify(notices::ended(run)));
-        done.iter().map(Run::key).collect()
+        let mut found = Vec::new();
+        for run in &done {
+            let refused = if run.failed() == Some(true) { self.look(run, cache).await.ok().and_then(|l| l.refused) } else { None };
+            self.notifier.notify(notices::ended(run, refused.as_ref()));
+            found.extend(refused.map(|why| Refused { run: (*run).clone(), why }));
+        }
+        Rung { told: done.iter().map(|r| r.key()).collect(), refused: found, looked_up }
     }
 
     /// Notes which runs take too long, and tells of each once.
@@ -375,36 +462,42 @@ impl Engine {
         prune(&mut told, watched, &fetch.answered, &fetch.fresh);
         let new = untold(slow, &mut told, &settings.mutes, self.silence(&settings).is_some());
         if told != settings.ledger.told_slow {
-            // If this cannot be saved, the worst case is one repeated notification after a restart.
-            let _ = self.settings.update(&mut |s| s.ledger.told_slow = told.clone());
+            self.settings.remember(&mut |s| s.ledger.told_slow = told.clone());
         }
         if let Some(notice) = notices::slow(&new) {
             self.notifier.notify(notice);
         }
     }
 
-    /// `told`: runs already announced by their bell.
-    fn alert(&self, watched: &[String], fetch: &Fetch, told: &HashSet<RunKey>) {
-        let fresh = &fetch.fresh;
+    fn alert(&self, watched: &[String], fetch: &Fetch, rung: Rung, refused: Vec<Refused>) {
         let settings = self.settings.load();
+        let runs: Vec<Run> = fetch.fresh.iter().cloned().chain(rung.looked_up).collect();
+        // A bell pressed since `ring` tells of its run at the next check.
+        let mut told: HashSet<RunKey> = rung.told.into_iter().chain(settings.bells.ended(&runs).into_iter().map(Run::key)).collect();
+        let refused: Vec<Refused> = refused.into_iter().filter(|r| !told.contains(&r.run.key())).collect();
+        told.extend(refused.iter().map(|r| r.run.key()));
         let mut ledger = settings.ledger.clone();
         ledger.synced.retain(|repo| watched.contains(repo));
         let quiet = self.silence(&settings).is_some();
 
         let (known, new): (Vec<Run>, Vec<Run>) =
-            fresh.iter().cloned().partition(|r| ledger.synced.contains(&r.repo));
-        let (_, ledger_after_new) = plan_alerts(&ledger, &new, &settings.mutes, quiet, true, told);
-        let (alerts, mut next) = plan_alerts(&ledger_after_new, &known, &settings.mutes, quiet, false, told);
+            runs.iter().cloned().partition(|r| ledger.synced.contains(&r.repo));
+        let (_, ledger_after_new) = plan_alerts(&ledger, &new, &settings.mutes, quiet, true, &told);
+        let (alerts, mut next) = plan_alerts(&ledger_after_new, &known, &settings.mutes, quiet, false, &told);
         next.synced.extend(fetch.answered.iter().cloned());
+        rung.refused.iter().for_each(|r| refused::note(&mut next.refusing, r));
+        let refused = refused::untold(refused, &mut next.refusing, &runs, &settings.mutes, quiet);
 
         if next != settings.ledger {
-            // If this cannot be saved, the worst case is one repeated alert after a restart.
-            let _ = self.settings.update(&mut |s| s.ledger = next.clone());
+            self.settings.remember(&mut |s| s.ledger = next.clone());
         }
         for alert in alerts {
-            if let Some(notice) = notice(alert, fresh) {
+            if let Some(notice) = notice(alert, &runs) {
                 self.notifier.notify(notice);
             }
+        }
+        if let Some(notice) = notices::refused(&refused) {
+            self.notifier.notify(notice);
         }
     }
 
@@ -476,8 +569,8 @@ impl Engine {
                 } else {
                     Streak { count: 0, capped: false }
                 };
-                let failed_step = cache.steps.get(&run.key()).filter(|_| needs_you).cloned().flatten();
-                RunView { run: run.clone(), needs_you, streak, failed_step, belled: false, slow: is_slow(run) }
+                let look = cache.looks.get(&run.key()).cloned().unwrap_or_default();
+                RunView { run: run.clone(), needs_you, streak, refused: look.refusal(), failed_step: look.failed_step.filter(|_| needs_you), belled: false, slow: is_slow(run) }
             })
             .collect();
         let names = display_names(settings.accounts());

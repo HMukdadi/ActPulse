@@ -90,6 +90,9 @@ impl RunSource for Router {
     async fn job_log(&self, repo: &str, job_id: u64) -> Result<String, ApiError> {
         self.of(repo)?.job_log(repo, job_id).await
     }
+    async fn refusal(&self, repo: &str, job_id: u64) -> Result<Option<String>, ApiError> {
+        self.of(repo)?.refusal(repo, job_id).await
+    }
 }
 
 #[async_trait]
@@ -112,6 +115,12 @@ impl PullSource for Router {
     }
     async fn reviews(&self, repo: &str, number: u64) -> Result<Vec<Review>, ApiError> {
         self.of(repo)?.reviews(repo, number).await
+    }
+    async fn is_clean(&self, repo: &str, number: u64) -> Result<bool, ApiError> {
+        self.of(repo)?.is_clean(repo, number).await
+    }
+    async fn runs_of(&self, repo: &str, sha: &str) -> Result<Vec<Run>, ApiError> {
+        self.of(repo)?.runs_of(repo, sha).await
     }
 }
 
@@ -162,6 +171,7 @@ mod tests {
         async fn run(&self, _: &str, _: u64) -> Result<Run, ApiError> { Err(ApiError::NotFound) }
         async fn jobs(&self, _: &str, _: u64) -> Result<Vec<Job>, ApiError> { Ok(vec![]) }
         async fn job_log(&self, _: &str, _: u64) -> Result<String, ApiError> { Ok(String::new()) }
+        async fn refusal(&self, _: &str, _: u64) -> Result<Option<String>, ApiError> { Ok(None) }
     }
 
     #[async_trait]
@@ -175,6 +185,8 @@ mod tests {
     impl PullSource for Fake {
         async fn open_pulls(&self, repo: &str) -> Result<Vec<Pull>, ApiError> { self.note("pulls", repo); Ok(vec![]) }
         async fn reviews(&self, _: &str, _: u64) -> Result<Vec<Review>, ApiError> { Ok(vec![]) }
+        async fn is_clean(&self, _: &str, _: u64) -> Result<bool, ApiError> { Ok(false) }
+        async fn runs_of(&self, _: &str, _: &str) -> Result<Vec<Run>, ApiError> { Ok(vec![]) }
     }
 
     #[async_trait]

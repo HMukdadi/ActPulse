@@ -275,3 +275,30 @@ test("marks_a_run_that_takes_longer_than_usual", async () => {
   await click(/^All activity/);
   expect(screen.getAllByText("longer than usual")).toHaveLength(1);
 });
+
+test("the_bell_keeps_focus_while_it_works", async () => {
+  const fake = await open(snapshot([running({ id: 7 })]));
+  fake.api.ringWhenDone.mockImplementation(() => new Promise(() => {}));
+  await click(/^All activity/);
+  const bell = screen.getByRole("button", { name: BELL }) as HTMLButtonElement;
+  bell.focus();
+  await click(BELL);
+  expect(bell.disabled).toBe(false);
+  expect(bell.getAttribute("aria-disabled")).toBe("true");
+  expect(document.activeElement).toBe(bell);
+  await click(BELL);
+  expect(fake.api.ringWhenDone).toHaveBeenCalledTimes(1);
+});
+
+test("a_refused_run_says_why_and_has_no_log", async () => {
+  await open(snapshot([failed({ id: 1 }, { refused: "payment problem or spending limit" })]));
+  expect(screen.getByText(/Did not start: payment problem or spending limit/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^(View logs|Copy error)/ })).toBeNull();
+  expect(screen.getByRole("button", { name: /^Re-run failed jobs/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^Dismiss/ })).toBeTruthy();
+});
+
+test("a_refused_run_without_a_reason", async () => {
+  await open(snapshot([failed({ id: 1 }, { refused: "" })]));
+  expect(screen.getByText(/Did not start ·/)).toBeTruthy();
+});

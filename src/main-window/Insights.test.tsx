@@ -13,8 +13,8 @@ const minutes: MinutesReport = {
   offline: false,
   readAt: new Date().toISOString(),
   accounts: [
-    { name: "me", problem: null, from: null, minutes: { total: 1203, usedCents: 722, billed: 1.5, byRunner: [{ name: "Linux", minutes: 1200 }, { name: "Windows", minutes: 3 }], byRepo: [{ name: "app", minutes: 1203 }] } },
-    { name: "work", problem: "Billing needs one more permission.", from: null, minutes: null },
+    { name: "me", problem: null, from: null, forecastCents: null, minutes: { total: 1203, usedCents: 722, billed: 1.5, byRunner: [{ name: "Linux", minutes: 1200 }, { name: "Windows", minutes: 3 }], byRepo: [{ name: "app", minutes: 1203 }] } },
+    { name: "work", problem: "Billing needs one more permission.", from: null, forecastCents: null, minutes: null },
   ],
 };
 const runners: RunnerList = {
@@ -196,4 +196,18 @@ test("reads_the_usage_again_in_a_new_month", async () => {
   await act(async () => { vi.advanceTimersByTime(20_000); });
   expect(fake.api.listMinutes).toHaveBeenCalledTimes(2);
   expect(fake.api.listRunners).toHaveBeenCalledTimes(1);
+});
+
+const heading = (forecastCents: number | null) =>
+  open((fake) => fake.api.listMinutes.mockResolvedValue({ ...minutes, accounts: [{ ...minutes.accounts[0], forecastCents }] }));
+
+test("shows_where_the_month_is_heading", async () => {
+  await heading(1300);
+  expect(page()).toContain("Heading for about $13.00 of $12 this month");
+});
+
+test("no_forecast_says_nothing", async () => {
+  await heading(null);
+  expect(page()).toContain("$7.22 of $12");
+  expect(page()).not.toContain("Heading");
 });

@@ -48,6 +48,8 @@ pub struct PullRow {
     #[serde(flatten)]
     pub pull: Pull,
     pub review: ReviewState,
+    /// It could be merged at the last look.
+    pub ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -92,7 +94,7 @@ async fn rows_of(source: &dyn PullSource, repo: &str) -> Result<Vec<PullRow>, Ap
     let mut rows = Vec::new();
     for pull in source.open_pulls(repo).await? {
         let review = review_of(&source.reviews(repo, pull.number).await?);
-        rows.push(PullRow { review, pull });
+        rows.push(PullRow { review, ready: false, pull });
     }
     Ok(rows)
 }
@@ -152,6 +154,12 @@ mod tests {
         }
         async fn reviews(&self, _: &str, _: u64) -> Result<Vec<Review>, ApiError> {
             Ok(Vec::new())
+        }
+        async fn is_clean(&self, _: &str, _: u64) -> Result<bool, ApiError> {
+            unreachable!()
+        }
+        async fn runs_of(&self, _: &str, _: &str) -> Result<Vec<crate::domain::model::Run>, ApiError> {
+            unreachable!()
         }
     }
 

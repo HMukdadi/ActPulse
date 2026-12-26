@@ -32,6 +32,11 @@ struct GitHub {
     /// Runs asked for by themselves, and what GitHub says; NotFound if nothing is set.
     singles: Mutex<HashMap<u64, Result<Run, ApiError>>>,
     single_requests: Mutex<Vec<u64>>,
+    /// The jobs of these runs; any other run has one job that failed at "Run tests".
+    jobs: Mutex<HashMap<u64, Result<Vec<Job>, ApiError>>>,
+    /// Why jobs were not started, and how often that was asked.
+    reason: Mutex<Option<String>>,
+    reason_requests: Mutex<u32>,
     /// Happens while such a run is being asked for.
     meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -57,9 +62,14 @@ impl RunSource for GitHub {
     }
     async fn jobs(&self, _: &str, run_id: u64) -> Result<Vec<Job>, ApiError> {
         self.job_requests.lock().unwrap().push(run_id);
-        Ok(vec![Job { id: 1, name: "test".into(), failed: true, failed_step: Some("Run tests".into()) }])
+        if let Some(jobs) = self.jobs.lock().unwrap().get(&run_id).cloned() { return jobs }
+        Ok(vec![Job { id: 1, name: "test".into(), failed: true, failed_step: Some("Run tests".into()), ran: true }])
     }
     async fn job_log(&self, _: &str, _: u64) -> Result<String, ApiError> { Ok(String::new()) }
+    async fn refusal(&self, _: &str, _: u64) -> Result<Option<String>, ApiError> {
+        *self.reason_requests.lock().unwrap() += 1;
+        Ok(self.reason.lock().unwrap().clone())
+    }
 }
 
 #[async_trait]
@@ -698,4 +708,201 @@ async fn runs_that_pile_up_behind_a_stopped_runner_make_one_notification() {
     w.github.answer("me/a", Ok((1..=10).map(queued).chain([hung]).collect()));
     w.sync().await;
     assert_eq!(titles(&w), ["CI has not started yet", LONGER]);
+}
+
+/// A full disk: nothing can be saved, but the app's own notes are kept.
+struct Unsaved(Memory);
+impl SettingsStore for Unsaved {
+    fn load(&self) -> Settings { self.0.load() }
+    fn update(&self, _: &mut dyn FnMut(&mut Settings)) -> anyhow::Result<()> { anyhow::bail!("disk full") }
+    fn remember(&self, change: &mut dyn FnMut(&mut Settings)) { let _ = self.0.update(change); }
+}
+
+#[tokio::test]
+async fn nothing_is_told_twice_when_settings_cannot_be_saved() {
+    let w = belled().await;
+    let settings = Arc::new(Unsaved(Memory(Mutex::new(w.settings.load()))));
+    let engine = Engine::new(w.github.clone(), w.github.clone(), w.clock.clone(), w.toasts.clone(), settings);
+    let slow = Run { branch: "dev".into(), ..under_way("me/a", 2, 90) };
+    let failed = Run { branch: "old".into(), ..run("me/a", 3, Conclusion::Failure, 5) };
+    w.github.answer("me/a", Ok(vec![run("me/a", 1, Conclusion::Success, 5), slow, failed]));
+    for _ in 0..3 { engine.sync().await; }
+    assert_eq!(titles(&w), ["CI passed on me/a", "CI failed on me/a", LONGER]);
+}
+
+#[tokio::test]
+async fn a_bell_pressed_during_a_look_up_tells_a_failure_once() {
+    let w = belled().await;
+    w.github.answer("me/a", Ok(vec![run("me/a", 2, Conclusion::Failure, 1)]));
+    w.github.singles.lock().unwrap().insert(1, Ok(run("me/a", 1, Conclusion::Success, 5)));
+    let settings = w.settings.clone();
+    *w.github.meanwhile.lock().unwrap() = Some(Box::new(move || ring(&settings, "me/a", 2)));
+    w.sync().await;
+    w.sync().await;
+    w.sync().await;
+    assert_eq!(titles(&w), ["CI passed on me/a", "CI failed on me/a"]);
+}
+
+#[tokio::test]
+async fn a_failure_found_by_look_up_is_followed_by_its_recovery() {
+    let w = belled().await;
+    w.github.answer("me/a", Ok(vec![]));
+    w.github.singles.lock().unwrap().insert(1, Ok(run("me/a", 1, Conclusion::Failure, 5)));
+    w.sync().await;
+    w.github.answer("me/a", Ok(vec![run("me/a", 2, Conclusion::Success, 1)]));
+    w.sync().await;
+    assert_eq!(titles(&w), ["CI failed on me/a", "CI is passing again"]);
+}
+
+const LIMIT: &str = "The job was not started because recent account payments have failed or your spending limit needs to be increased.";
+
+/// GitHub lists this run as failed, and never started its job.
+fn refuse(w: &World, repo: &str, id: u64, mins_ago: i64) {
+    let job = Job { id, name: "test".into(), failed: true, failed_step: None, ran: false };
+    w.github.jobs.lock().unwrap().insert(id, Ok(vec![job]));
+    *w.github.reason.lock().unwrap() = Some(LIMIT.into());
+    w.github.answer(repo, Ok(vec![run(repo, id, Conclusion::Failure, mins_ago)]));
+}
+
+#[tokio::test]
+async fn a_refused_run_is_told_and_marked_as_not_started() {
+    let w = world(&["me/a"]);
+    w.sync().await;
+    refuse(&w, "me/a", 1, 5);
+    let (snapshot, _) = w.sync().await;
+    w.sync().await;
+    assert_eq!(titles(&w), ["CI did not start on me/a"]);
+    assert_eq!(snapshot.runs[0].refused.as_deref(), Some("payment problem or spending limit"));
+    // Read once, however often it is shown.
+    assert_eq!((w.github.job_requests.lock().unwrap().len(), *w.github.reason_requests.lock().unwrap()), (1, 1));
+}
+
+#[tokio::test]
+async fn ten_refusals_in_two_repos_make_one_notification() {
+    let w = world(&["me/a", "me/b"]);
+    w.sync().await;
+    for n in 1..=10 {
+        refuse(&w, if n % 2 == 0 { "me/a" } else { "me/b" }, n as u64, 60 - n);
+        w.sync().await;
+    }
+    assert_eq!(titles(&w), ["CI did not start on me/b"]);
+}
+
+#[tokio::test]
+async fn a_refusal_after_a_pass_is_told_again() {
+    let w = world(&["me/a"]);
+    w.sync().await;
+    refuse(&w, "me/a", 1, 9);
+    w.sync().await;
+    w.github.answer("me/a", Ok(vec![run("me/a", 2, Conclusion::Success, 5)]));
+    w.sync().await;
+    refuse(&w, "me/a", 3, 1);
+    w.sync().await;
+    assert_eq!(titles(&w), ["CI did not start on me/a", "CI is passing again", "CI did not start on me/a"]);
+}
+
+#[tokio::test]
+async fn unreadable_jobs_still_give_the_failure() {
+    let w = world(&["me/a"]);
+    w.sync().await;
+    w.github.jobs.lock().unwrap().insert(1, Err(ApiError::Offline));
+    w.github.answer("me/a", Ok(vec![run("me/a", 1, Conclusion::Failure, 5)]));
+    let (snapshot, _) = w.sync().await;
+    assert_eq!(titles(&w), ["CI failed on me/a"]);
+    assert_eq!(snapshot.runs[0].refused, None);
+    // Tried again, so that the row can still say more.
+    refuse(&w, "me/a", 1, 5);
+    assert!(w.sync().await.0.runs[0].refused.is_some());
+    assert_eq!(titles(&w).len(), 1);
+}
+
+#[tokio::test]
+async fn a_belled_refusal_says_it_did_not_start_once() {
+    let w = belled().await;
+    w.settings.0.lock().unwrap().mutes.repos.insert("me/a".into());
+    refuse(&w, "me/a", 1, 5);
+    w.sync().await;
+    w.sync().await;
+    assert_eq!(titles(&w), ["CI did not start on me/a"]);
+}
+
+#[tokio::test]
+async fn a_refusal_during_a_pause_is_only_marked() {
+    let w = world(&["me/a"]);
+    w.sync().await;
+    w.settings.0.lock().unwrap().paused_until = Some(now() + Span::hours(1));
+    refuse(&w, "me/a", 1, 5);
+    let (snapshot, _) = w.sync().await;
+    assert!(titles(&w).is_empty() && snapshot.runs[0].refused.is_some());
+}
+
+#[tokio::test]
+async fn an_unrelated_pass_does_not_repeat_a_refusal() {
+    let w = world(&["me/a", "me/free"]);
+    w.sync().await;
+    for n in 0..5 {
+        // Free runs, here and in another repository, pass while the allowance is spent.
+        w.github.answer("me/free", Ok(vec![Run { workflow_id: 3, ..run("me/free", 100 + n, Conclusion::Success, 50 - 2 * n as i64) }]));
+        refuse(&w, "me/a", 1 + n, 51 - 2 * n as i64);
+        let own_runner = Run { workflow_id: 2, workflow: "Deploy".into(), ..run("me/a", 200 + n, Conclusion::Success, 50 - 2 * n as i64) };
+        let refused = run("me/a", 1 + n, Conclusion::Failure, 51 - 2 * n as i64);
+        w.github.answer("me/a", Ok(vec![own_runner, refused]));
+        w.sync().await;
+    }
+    assert_eq!(titles(&w), ["CI did not start on me/a"]);
+}
+
+#[tokio::test]
+async fn older_and_dismissed_refusals_stay_marked() {
+    let w = world(&["me/a"]);
+    w.sync().await;
+    refuse(&w, "me/a", 1, 9);
+    w.sync().await;
+    refuse(&w, "me/a", 2, 5);
+    w.github.answer("me/a", Ok(vec![run("me/a", 2, Conclusion::Failure, 5), run("me/a", 1, Conclusion::Failure, 9)]));
+    w.sync().await;
+    w.settings.0.lock().unwrap().dismissed.insert((2, 1));
+    let (snapshot, _) = w.sync().await;
+    assert_eq!(snapshot.runs.iter().map(|r| (r.needs_you, r.refused.is_some())).collect::<Vec<_>>(), [(false, true), (false, true)]);
+}
+
+/// Refused runs 1 to `count`, each on its own branch.
+fn refuse_branches(w: &World, count: u64) {
+    let runs = (1..=count).map(|n| {
+        refuse(w, "me/a", n, 5);
+        Run { branch: format!("b{n}"), ..run("me/a", n, Conclusion::Failure, 5) }
+    });
+    let runs = runs.collect();
+    w.github.answer("me/a", Ok(runs));
+}
+
+#[tokio::test]
+async fn many_refusals_at_once_are_not_called_failures() {
+    let w = world(&["me/a"]);
+    w.sync().await;
+    refuse_branches(&w, 14);
+    w.sync().await;
+    assert_eq!(titles(&w), ["14 runs did not start"]);
+}
+
+#[tokio::test]
+async fn one_unreadable_run_does_not_hide_the_other_refusals() {
+    let w = world(&["me/a"]);
+    w.sync().await;
+    refuse_branches(&w, 4);
+    w.github.jobs.lock().unwrap().insert(4, Err(ApiError::Other("502".into())));
+    w.sync().await;
+    let mut told = titles(&w);
+    told.sort();
+    assert_eq!(told, ["3 runs did not start", "CI failed on me/a"]);
+}
+
+#[tokio::test]
+async fn a_refusal_told_by_a_bell_is_not_told_again() {
+    let w = belled().await;
+    refuse(&w, "me/a", 1, 5);
+    w.sync().await;
+    refuse(&w, "me/a", 2, 1);
+    w.sync().await;
+    assert_eq!(titles(&w), ["CI did not start on me/a"]);
 }

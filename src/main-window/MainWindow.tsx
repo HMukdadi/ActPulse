@@ -75,13 +75,14 @@ export function MainWindow({ onSettings, onAddRepos, onSignInAgain, onAsked, act
       const view = await api.takeView();
       if (!view) return;
       onAsked?.();
-      pick({ kind: view.kind === "run" ? "all" : "insights" });
+      pick({ kind: view.kind === "run" ? "all" : view.kind });
       if (view.kind === "run") {
         setOpened(view.run[0]);
         setNote(view.problem ?? "");
       } else {
-        // Already open, it would keep figures older than the notification.
-        setRefreshed((n) => n + 1);
+        // Already open, it would keep what is older than the notification.
+        if (view.kind === "insights") setRefreshed((n) => n + 1);
+        else reload();
       }
     };
     void api.onViewAsked(() => void take())

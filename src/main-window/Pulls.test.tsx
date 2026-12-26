@@ -10,7 +10,7 @@ afterEach(() => { cleanup(); vi.useRealTimers(); });
 const pull = (more: Partial<PullRow> = {}): PullRow => ({
   repo: "me/app", number: 12, title: "Add login", author: "sam", draft: false, headSha: "abc",
   url: "https://github.com/me/app/pull/12", updatedAt: new Date().toISOString(),
-  review: "approved", ...more,
+  review: "approved", ready: false, ...more,
 });
 const answer = (rows: PullRow[] = [], failed: Pulls["failed"] = []): Pulls => ({ rows, failed });
 
@@ -123,4 +123,21 @@ test("does_not_ask_while_the_window_is_hidden", async () => {
   fake.api.isShown.mockResolvedValue(true);
   await act(async () => { fireEvent.focus(window); });
   expect(fake.api.listPulls).toHaveBeenCalledTimes(2);
+});
+
+test("a_ready_row_says_so", async () => {
+  const fake = await show(answer([pull({ ready: true })]));
+  await open();
+  expect(screen.getByRole("listitem").textContent).toContain("Ready to merge · Approved");
+  // What the list of runs says is newer.
+  await act(async () => fake.emit(snapshot([view({ headSha: "abc", status: "inProgress", conclusion: null })])));
+  expect(screen.getByRole("listitem").textContent).toContain("Checks running");
+  expect(screen.getByRole("listitem").textContent).not.toContain("Ready to merge");
+});
+
+test("a_link_to_pull_requests_opens_them_anew", async () => {
+  const fake = await show(answer(), answer([pull({ ready: true })]));
+  await act(async () => fake.ask({ kind: "pulls" }));
+  expect(screen.getByRole("heading", { name: "Pull requests" })).toBeTruthy();
+  expect(screen.getByRole("listitem").textContent).toContain("Ready to merge");
 });
