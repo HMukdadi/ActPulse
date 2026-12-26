@@ -1,0 +1,53 @@
+[package]
+name = "actions-monitor"
+version = "0.8.0"
+description = "Watch and control GitHub Actions"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "actions_monitor_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["image-png", "tray-icon"] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+getrandom = "0.4"
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
+windows-registry = "0.6"
+reqwest = "0.13.5"
+async-trait = "0.1.92"
+anyhow = "1.0.105"
+keyring = "4"
+tokio = { version = "1.55.0", features = ["macros", "sync", "time"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
+tauri-plugin-updater = "2"
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6.5"

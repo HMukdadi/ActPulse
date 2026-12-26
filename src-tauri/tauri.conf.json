@@ -1,0 +1,70 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ActPulse",
+  "version": "0.8.0",
+  "identifier": "com.actionsmonitor.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "ActPulse",
+        "width": 1000,
+        "height": 640,
+        "minWidth": 720,
+        "minHeight": 480,
+        "label": "main",
+        "visible": false
+      },
+      {
+        "label": "tray",
+        "url": "index.html#tray",
+        "title": "ActPulse",
+        "width": 360,
+        "height": 460,
+        "visible": false,
+        "decorations": false,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "createUpdaterArtifacts": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "installer/header.bmp",
+        "sidebarImage": "installer/sidebar.bmp"
+      }
+    }
+  },
+  "mainBinaryName": "ActPulse",
+  "plugins": {
+    "deep-link": { "desktop": { "schemes": ["actpulse"] } },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMwNjM3QUI3NkY1MDA4OUEKUldTYUNGQnZ0M3BqTUpuSFA3M2p5NnFmcGt2QVpNQ3R2aXpwdENyaitSS2owMWROWjhKNGVtT0oK",
+      "endpoints": ["https://github.com/HMukdadi/ActPulse-releases/releases/latest/download/latest.json"],
+      "windows": { "installMode": "passive" }
+    }
+  }
+}

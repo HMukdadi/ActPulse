@@ -1,0 +1,114 @@
+# ActPulse
+
+A Windows tray app that watches your GitHub Actions. It tells you when a run fails and lets you
+re-run it without opening the browser.
+
+**[Download for Windows](https://github.com/HMukdadi/ActPulse-releases/releases/latest)**
+
+## What it does
+
+- **Notifications** when a run fails, passes again, or takes much longer than usual.
+- **A bell** on any running workflow, to be told when that run ends.
+- **Re-run, cancel or start** workflows from the app.
+- **Copy the error**, ready to paste into an AI coding assistant, or search and save the full log.
+- **Pull requests** in one list, with their checks and reviews.
+- **Insights**: this month's Actions usage, self-hosted runners, and how often each workflow fails.
+- **Several GitHub accounts** at once, mute and quiet hours, light and dark mode.
+
+## Install
+
+Download the newest installer from
+[ActPulse-releases](https://github.com/HMukdadi/ActPulse-releases/releases/latest) and run it. It is
+not code-signed, so Windows may show "Windows protected your PC". If you trust it, choose
+**More info**, then **Run anyway**.
+
+## Update
+
+**Settings → About → Check for updates**. If there is a newer version, **Update and restart**
+installs it. Nothing is checked until you press the button.
+
+## Sign in
+
+You can watch several GitHub logins at once. Add or remove them under **Settings → GitHub accounts**.
+Repositories from all of them appear in one list. If one login expires, the others keep being
+watched. Upgrading from 0.2.0 keeps your login and chosen repositories.
+
+- If the GitHub command line (`gh`) is signed in on this PC, press **Use <your login>**.
+- Otherwise paste a fine-grained token with the repository permissions **Actions: Read and write**
+  and **Metadata: Read**. Add **Contents: Read** if you want to run workflows by hand, and
+  **Pull requests: Read-only** to list pull requests.
+- For **Insights**, add the repository permission **Administration: Read-only** (runners) and the
+  account permission **Plan: Read-only** (minutes). With `gh`, minutes need
+  `gh auth refresh -h github.com -s user`, which also lets that sign-in change your profile.
+
+Then choose the repositories to watch.
+
+## What it reads and stores
+
+- It talks only to GitHub: your repository list, their workflow runs and jobs, and job logs when
+  you ask for them. To run a workflow by hand it also reads the workflow files, branches and
+  environments. For the pull request view it reads open pull requests and their reviews. It sends only re-run, cancel and run requests, when you ask. **Save** writes a log
+  to your Downloads folder.
+- A pasted token is kept in Windows Credential Manager. A `gh` login is read when needed and is
+  never saved by this app.
+- Settings (watched repositories, mutes, quiet hours, what was already notified, unused
+  re-run button codes, runs with a bell) are a JSON file in
+  `%APPDATA%\com.actionsmonitor.app\`. It contains no token.
+- **Copy** puts log text on your clipboard. GitHub hides saved secrets in logs, but check for
+  private names or data before pasting it elsewhere.
+
+## Using it
+
+The side bar has **Needs you**, **All activity** and **Running now**, then your repositories and
+**Add repositories**. **Pull requests** lists the open ones with their checks (GitHub Actions only)
+and review state. At its foot, **Pause notifications** silences them for an hour or until
+8:00 in the morning; failures still appear in the app.
+
+Click a notification to open the run it is about, or **Insights** for runners and the allowance. This
+also works later from the Windows notification list (`Win+N`), and it starts ActPulse if it was
+closed. The installer registers `actpulse://` links for this. Any program or web page can open such
+a link, but only the **Re-run failed jobs** button of a notification can start a re-run, and it
+works once.
+
+Security software can refuse to register these links. Notifications can then be clicked only while
+they are on screen and ActPulse is running. **Settings → About** says so when that is the case.
+
+The bell on a running workflow gives you one notification when that run ends, whatever the result,
+also for a muted repository. It waits while notifications are paused. A run that takes at least twice
+its usual time, and at least 10 minutes more, is reported once and marked **longer than usual**. With
+fewer than three passed runs to compare, that is after an hour. ActPulse never cancels a run by itself.
+
+**Insights** keeps its last figures while GitHub cannot be reached, and says when they are from.
+
+The number on the tray icon is how many runs need you. Closing the window keeps the app running;
+quit from the tray menu. In the list: up and down move, `R` re-runs the failed jobs, `L` opens the
+log, `/` finds a repository, `Esc` goes back.
+
+## Development
+
+ActPulse is built with [Tauri 2](https://tauri.app), Rust, React and TypeScript, and runs on Windows
+only. Install [Tauri's prerequisites](https://tauri.app/start/prerequisites/) first.
+
+```powershell
+npm install
+```
+
+Start the app:
+
+```powershell
+npm run tauri dev
+```
+
+Run the tests:
+
+```powershell
+npm test
+```
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+## Licence
+
+Copyright (C) 2026 HMukdadi. ActPulse is free software under the [GNU AGPL, version 3](LICENSE).
