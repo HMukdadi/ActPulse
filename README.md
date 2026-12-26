@@ -3,7 +3,7 @@
 A Windows tray app that watches your GitHub Actions. It tells you when a run fails and lets you
 re-run it without opening the browser.
 
-**[Download for Windows](https://github.com/HMukdadi/ActPulse-releases/releases/latest)**
+**[Download for Windows](https://github.com/HMukdadi/ActPulse/releases/latest)**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/activity-dark.png">
@@ -39,7 +39,7 @@ The projects and people shown are made up.
 ## Install
 
 Download the newest installer from
-[ActPulse-releases](https://github.com/HMukdadi/ActPulse-releases/releases/latest) and run it. It is
+[Releases](https://github.com/HMukdadi/ActPulse/releases/latest) and run it. It is
 not code-signed, so Windows may show "Windows protected your PC". If you trust it, choose
 **More info**, then **Run anyway**.
 

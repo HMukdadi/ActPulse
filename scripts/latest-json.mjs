@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const RELEASES = "https://github.com/HMukdadi/ActPulse-releases/releases/download";
+const RELEASES = "https://github.com/HMukdadi/ActPulse/releases/download";
 
 export function latestJson(version, signature, date) {
   return {
