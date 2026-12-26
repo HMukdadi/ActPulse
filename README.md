@@ -5,6 +5,11 @@ re-run it without opening the browser.
 
 **[Download for Windows](https://github.com/HMukdadi/ActPulse-releases/releases/latest)**
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/activity-dark.png">
+  <img src="assets/screenshots/activity-light.png" alt="The ActPulse window: one failed run with a Re-run button, two runs in progress with a bell, and recent runs" width="860">
+</picture>
+
 ## What it does
 
 - **Notifications** when a run fails, passes again, or takes much longer than usual.
@@ -14,6 +19,22 @@ re-run it without opening the browser.
 - **Pull requests** in one list, with their checks and reviews.
 - **Insights**: this month's Actions usage, self-hosted runners, and how often each workflow fails.
 - **Several GitHub accounts** at once, mute and quiet hours, light and dark mode.
+
+## Screenshots
+
+The projects and people shown are made up.
+
+**Pull requests**, with their checks and reviews:
+
+<img src="assets/screenshots/pull-requests.png" alt="Three pull requests: one approved, one with failed checks, one draft" width="720">
+
+**Insights**: usage, runners and trends:
+
+<img src="assets/screenshots/insights.png" alt="Usage of $5.64 of $12 this month, one self-hosted runner, and failure rates of two workflows" width="720">
+
+**The small window** by the clock:
+
+<img src="assets/screenshots/tray.png" alt="The tray window: one failed run and two in progress" width="380">
 
 ## Install
 
