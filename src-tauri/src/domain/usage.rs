@@ -85,6 +85,15 @@ pub fn permission_hint(source: &Source) -> String {
     }
 }
 
+/// Why an account's billing could not be read.
+pub fn unread(error: ApiError, account: &Account) -> String {
+    match error {
+        // GitHub answers 404 as well as 403 to a token without the right.
+        ApiError::Forbidden | ApiError::NotFound => permission_hint(&account.source),
+        other => explain(other),
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountMinutes {
@@ -128,11 +137,7 @@ pub async fn gather(source: &dyn UsageSource, accounts: &[Account], now: DateTim
         let read = items.map(|items| summarize(&items));
         let answer = last.answer(&account.id, read, now);
         offline |= answer.error == Some(ApiError::Offline);
-        let problem = answer.error.map(|error| match error {
-            // GitHub answers 404 as well as 403 to a token without the right.
-            ApiError::Forbidden | ApiError::NotFound => permission_hint(&account.source),
-            other => explain(other),
-        });
+        let problem = answer.error.map(|error| unread(error, account));
         all.push(AccountMinutes { name, minutes: answer.data, from: answer.from, forecast_cents, problem });
     }
     (all, offline)

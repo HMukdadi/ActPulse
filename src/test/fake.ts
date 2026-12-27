@@ -39,7 +39,7 @@ export const listing = (...repos: [string, ...string[]][]): Listing => ({
 
 /** An in-memory Api; `emit`, `ask` and `openRun` stand in for the events from Rust. */
 export function fakeApi(current: Snapshot, settings: Preferences = preferences()) {
-  const listeners: { snapshot?: (s: Snapshot) => void; asked?: () => void } = {};
+  const listeners: { snapshot?: (s: Snapshot) => void; asked?: () => void; pulls?: () => void } = {};
   let asked: View | null = null;
   const ask = (view: View) => { asked = view; listeners.asked?.(); };
   const done = () => vi.fn(async () => {});
@@ -62,10 +62,12 @@ export function fakeApi(current: Snapshot, settings: Preferences = preferences()
     listPulls: vi.fn<Api["listPulls"]>(async () => ({ rows: [], failed: [] })),
     mergeWay: vi.fn<Api["mergeWay"]>(async () => "squash"),
     mergePull: vi.fn<Api["mergePull"]>(async () => {}),
+    mergeLater: vi.fn<Api["mergeLater"]>(async () => {}),
+    cancelMerge: vi.fn<Api["cancelMerge"]>(async () => true),
     listMinutes: vi.fn<Api["listMinutes"]>(async () => ({ accounts: [], included: 12, offline: false, readAt: new Date().toISOString() })),
     listRunners: vi.fn<Api["listRunners"]>(async () => ({ repos: [], old: [], failed: [], offline: false })),
     listTrends: vi.fn<Api["listTrends"]>(async () => ({ rows: [], partial: [], old: [], failed: [], offline: false })),
-    listCosts: vi.fn<Api["listCosts"]>(async () => ({ rows: [], again: { runs: 0, minutes: 0, cents: null }, uncounted: 0, partial: [], old: [], failed: [], offline: false })),
+    listCosts: vi.fn<Api["listCosts"]>(async () => ({ rows: [], again: { runs: 0, minutes: 0, cents: null }, uncounted: 0, unpriced: null, partial: [], old: [], failed: [], offline: false })),
     listRepos: vi.fn<Api["listRepos"]>(async () => listing(["me/app"], ["me/api"])),
     listAccounts: vi.fn<Api["listAccounts"]>(async () => [{ id: "a1", name: "me", source: "gh" }]),
     ghLogins: vi.fn<Api["ghLogins"]>(async () => []),
@@ -79,15 +81,19 @@ export function fakeApi(current: Snapshot, settings: Preferences = preferences()
     appVersion: vi.fn<Api["appVersion"]>(async () => "1.2.3"),
     linksWork: vi.fn<Api["linksWork"]>(async () => true),
     checkUpdate: vi.fn<Api["checkUpdate"]>(async () => null),
+    updatedFrom: vi.fn<Api["updatedFrom"]>(async () => null),
+    newsSeen: done(),
     installUpdate: done(),
     onSnapshot: vi.fn<Api["onSnapshot"]>(async (cb) => { listeners.snapshot = cb; return () => {}; }),
     onViewAsked: vi.fn<Api["onViewAsked"]>(async (cb) => { listeners.asked = cb; return () => {}; }),
+    onPullsChanged: vi.fn<Api["onPullsChanged"]>(async (cb) => { listeners.pulls = cb; return () => {}; }),
     takeView: vi.fn<Api["takeView"]>(async () => { const view = asked; asked = null; return view; }),
   } satisfies Api;
   return {
     api,
     emit: (s: Snapshot) => listeners.snapshot?.(s),
     ask,
+    pullsChanged: () => listeners.pulls?.(),
     openRun: (run: RunKey) => ask({ kind: "run", run, problem: null }),
   };
 }

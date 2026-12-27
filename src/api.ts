@@ -28,6 +28,10 @@ export interface Api {
   mergeWay(repo: string): Promise<MergeWay>;
   /** Merges what was shown, after ActPulse has looked at it again. */
   mergePull(target: MergeTarget, way: MergeWay): Promise<void>;
+  /** Merges what was shown once its checks pass. */
+  mergeLater(target: MergeTarget, way: MergeWay): Promise<void>;
+  /** False when it was already being merged. */
+  cancelMerge(repo: string, number: number): Promise<boolean>;
   listMinutes(): Promise<MinutesReport>;
   listRunners(): Promise<RunnerList>;
   listTrends(): Promise<Trends>;
@@ -48,13 +52,18 @@ export interface Api {
   appVersion(): Promise<string>;
   /** Whether a notification can be clicked after it leaves the screen. */
   linksWork(): Promise<boolean>;
-  /** The newer version that can be installed, if there is one. */
-  checkUpdate(): Promise<string | null>;
+  /** The newer version that can be installed, if there is one, and what it changes, one line each. */
+  checkUpdate(): Promise<{ version: string; notes: string } | null>;
+  /** The version before the last update, null in it when unknown. Null when there is no news to show. */
+  updatedFrom(): Promise<{ from: string | null } | null>;
+  newsSeen(): Promise<void>;
   installUpdate(): Promise<void>;
   onSnapshot(callback: (snapshot: Snapshot) => void): Promise<Unlisten>;
   /** The view a clicked notification asked for. Gives it once. */
   takeView(): Promise<View | null>;
   onViewAsked(callback: () => void): Promise<Unlisten>;
+  /** A pull request was merged, or is no longer waited for. */
+  onPullsChanged(callback: () => void): Promise<Unlisten>;
 }
 
 export const tauriApi: Api = {
@@ -75,6 +84,8 @@ export const tauriApi: Api = {
   listPulls: () => invoke("list_pulls"),
   mergeWay: (repo) => invoke("merge_way", { repo }),
   mergePull: (target, way) => invoke("merge_pull", { target, way }),
+  mergeLater: (target, way) => invoke("merge_later", { target, way }),
+  cancelMerge: (repo, number) => invoke("cancel_merge", { repo, number }),
   listMinutes: () => invoke("list_minutes"),
   listRunners: () => invoke("list_runners"),
   listTrends: () => invoke("list_trends"),
@@ -93,10 +104,13 @@ export const tauriApi: Api = {
   appVersion: getVersion,
   linksWork: () => invoke("links_work"),
   checkUpdate: () => invoke("check_update"),
+  updatedFrom: () => invoke("updated_from"),
+  newsSeen: () => invoke("news_seen"),
   installUpdate: () => invoke("install_update"),
   onSnapshot: (callback) => listen<Snapshot>("snapshot-updated", (e) => callback(e.payload)),
   takeView: () => invoke("take_view"),
   onViewAsked: (callback) => listen("view-asked", callback),
+  onPullsChanged: (callback) => listen("pulls-changed", callback),
 };
 
 export const ApiContext = createContext<Api>(tauriApi);

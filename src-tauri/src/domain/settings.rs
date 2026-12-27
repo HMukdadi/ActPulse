@@ -6,6 +6,9 @@ use super::model::RunKey;
 use super::quiet::QuietHours;
 use super::ready::PullKey;
 use super::runners::RunnerMemory;
+use super::through::Followed;
+use super::told::Told;
+use super::waiting::Waiting;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -51,6 +54,14 @@ pub struct Settings {
     pub rerun_codes: Codes,
     /// Runs whose end is to be told.
     pub bells: Bells,
+    /// Pull requests to merge once their checks pass.
+    pub waiting: Vec<Waiting>,
+    /// Merges whose end is to be told.
+    pub followed: Vec<Followed>,
+    /// Notifications held back until quiet hours or a pause end, oldest first.
+    pub untold: Vec<Told>,
+    /// The version whose news was seen last.
+    pub seen_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +85,11 @@ impl Settings {
         format!("a{}", self.next_account)
     }
 
+    /// Nothing has ever been set up here.
+    pub fn is_new(&self) -> bool {
+        self.accounts.is_none() && self.watched.is_empty()
+    }
+
     pub fn accounts(&self) -> &[Account] {
         self.accounts.as_deref().unwrap_or_default()
     }
@@ -90,5 +106,22 @@ mod tests {
         assert_eq!(serde_json::to_string(&Theme::Light).unwrap(), r#""light""#);
         assert_eq!(old.included_dollars(), 12);
         assert_eq!(old.bells, Bells::default());
+    }
+
+    #[test]
+    fn only_a_first_start_is_new() {
+        assert!(Settings::default().is_new());
+        assert!(!Settings { accounts: Some(vec![]), ..Settings::default() }.is_new());
+        assert!(!Settings { watched: vec!["me/a".into()], ..Settings::default() }.is_new());
+    }
+
+    #[test]
+    fn an_agreement_to_merge_survives_a_restart() {
+        use crate::domain::merge::{Target, Way};
+        let old: Settings = serde_json::from_str(r#"{"watched":["me/a"],"bells":{}}"#).unwrap();
+        assert!(old.waiting.is_empty() && old.followed.is_empty() && old.untold.is_empty());
+        let target = Target { repo: "me/a".into(), number: 12, sha: "abc".into(), base: "main".into() };
+        let new = Settings { waiting: vec![Waiting { target, way: Way::Squash, since: DateTime::UNIX_EPOCH }], ..old };
+        assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&new).unwrap()).unwrap(), new);
     }
 }

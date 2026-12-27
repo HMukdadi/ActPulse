@@ -3,6 +3,7 @@ import { useApi } from "../api";
 import { repoLabel, statusOf, type Status } from "../format";
 import { useMonitor, useNow } from "../hooks";
 import { Icon } from "../Icon";
+import { WhatsNew } from "../WhatsNew";
 import { Insights } from "./Insights";
 import type { RunView, Snapshot } from "../types";
 import { BulkBar } from "./BulkBar";
@@ -165,8 +166,9 @@ export function MainWindow({ onSettings, onAddRepos, onSignInAgain, onAsked, act
           <LogView view={logs} onClose={() => setLogs(null)} />
         ) : (
           <div className="list" ref={list}>
+            <WhatsNew />
             {snapshot && <Notices snapshot={snapshot} onSignInAgain={onSignInAgain} />}
-            {onPulls ? <PullList pulls={pulls} error={pullsError} snapshot={snapshot} watched={watched} now={now} merges={merging.merges} />
+            {onPulls ? <PullList pulls={pulls} error={pullsError} snapshot={snapshot} watched={watched} now={now} merges={merging.merges} onChange={reload} />
             : onInsights ? <Insights active={active} watched={watched} now={now} asked={refreshed} />
             : <>
             {picked && <BulkBar selected={selected} sending={bulk.sending} onSend={(action, targets) => void bulk.send(action, targets)} />}

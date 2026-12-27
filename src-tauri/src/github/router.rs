@@ -80,7 +80,7 @@ impl HistorySource for Router {
 
 #[async_trait]
 impl JobTimes for Router {
-    async fn job_times(&self, repo: &str, run_id: u64) -> Result<Vec<JobTime>, ApiError> {
+    async fn job_times(&self, repo: &str, run_id: u64) -> Result<Fetched<Vec<JobTime>>, ApiError> {
         self.of(repo)?.job_times(repo, run_id).await
     }
 }
@@ -138,7 +138,7 @@ impl Merger for Router {
     async fn way(&self, repo: &str) -> Result<Way, ApiError> {
         self.of(repo)?.way(repo).await
     }
-    async fn merge(&self, target: &Target, way: Way) -> Result<(), ApiError> {
+    async fn merge(&self, target: &Target, way: Way) -> Result<Option<String>, ApiError> {
         self.of(&target.repo)?.merge(target, way).await
     }
 }
@@ -211,7 +211,7 @@ mod tests {
     #[async_trait]
     impl Merger for Fake {
         async fn way(&self, _: &str) -> Result<Way, ApiError> { Ok(Way::Squash) }
-        async fn merge(&self, target: &Target, _: Way) -> Result<(), ApiError> { self.note("merge", &target.repo); Ok(()) }
+        async fn merge(&self, target: &Target, _: Way) -> Result<Option<String>, ApiError> { self.note("merge", &target.repo); Ok(None) }
     }
 
     #[async_trait]
@@ -231,7 +231,7 @@ mod tests {
 
     #[async_trait]
     impl JobTimes for Fake {
-        async fn job_times(&self, _: &str, _: u64) -> Result<Vec<JobTime>, ApiError> { Ok(vec![]) }
+        async fn job_times(&self, _: &str, _: u64) -> Result<Fetched<Vec<JobTime>>, ApiError> { Err(ApiError::NotFound) }
     }
 
     #[async_trait]

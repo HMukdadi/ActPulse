@@ -10,7 +10,7 @@ afterEach(() => { cleanup(); vi.useRealTimers(); });
 const pull = (more: Partial<PullRow> = {}): PullRow => ({
   repo: "me/app", number: 12, title: "Add login", author: "sam", draft: false, headSha: "abc", base: "main",
   url: "https://github.com/me/app/pull/12", updatedAt: new Date().toISOString(),
-  review: "approved", ready: false, ...more,
+  review: "approved", ready: false, waiting: false, ...more,
 });
 const answer = (rows: PullRow[] = [], failed: Pulls["failed"] = []): Pulls => ({ rows, failed });
 
@@ -225,6 +225,16 @@ test("a_change_closes_the_question", async () => {
   }
 });
 
+test("the_question_does_not_come_back_by_itself", async () => {
+  const fake = await show(answer([ready()]));
+  await open();
+  await merge();
+  await act(async () => fake.emit(snapshot([view({ headSha: "abc", status: "inProgress", conclusion: null })])));
+  await act(async () => fake.emit(snapshot([view({ headSha: "abc" })])));
+  expect(row()).toContain("Ready to merge");
+  expect(screen.queryByRole("button", { name: "Yes, merge" })).toBeNull();
+});
+
 test("each_way_has_its_words", async () => {
   for (const [way, words] of [["merge", "with a merge commit"], ["rebase", "by adding its commits"]] as const) {
     const fake = await show(answer([ready()]));
@@ -283,4 +293,117 @@ test("two_refusals_are_both_shown", async () => {
   }
   await act(async () => refuse.forEach((no) => no("It may have been merged.")));
   for (const number of [12, 13]) expect(screen.getByText(`app #${number}: It may have been merged.`)).toBeTruthy();
+});
+
+/** Its checks run. */
+async function busy(row: PullRow, ...rest: Pulls[]) {
+  const fake = await show(answer([row]), ...rest);
+  await act(async () => fake.emit(snapshot([view({ headSha: "abc", status: "inProgress", conclusion: null })])));
+  await open();
+  return fake;
+}
+const later = () => press("Merge pull request 12 when ready");
+
+test("a_row_with_running_checks_offers_to_wait", async () => {
+  await busy(pull());
+  expect(screen.getByRole("button", { name: "Merge pull request 12 when ready" }).textContent).toBe("Merge when ready");
+  cleanup();
+  for (const not of [{ draft: true }, { review: "changesRequested" as const }]) {
+    await busy(pull(not));
+    expect(screen.queryByRole("button", { name: /^Merge/ })).toBeNull();
+    cleanup();
+  }
+  for (const runs of [[view({ headSha: "abc", conclusion: "failure" })], []]) {
+    const fake = await show(answer([pull()]));
+    await act(async () => fake.emit(snapshot(runs)));
+    await open();
+    expect(screen.queryByRole("button", { name: /^Merge/ })).toBeNull();
+    cleanup();
+  }
+});
+
+test("asks_before_waiting", async () => {
+  const fake = await busy(pull());
+  await later();
+  expect(row()).toContain("Merge into main as one commit when its checks pass? This can start a deployment.");
+  expect(document.activeElement?.textContent).toBe("Not now");
+  await press("Not now");
+  expect(row()).not.toContain("Merge into main");
+  expect(fake.api.mergeLater).not.toHaveBeenCalled();
+});
+
+test("yes_waits_for_what_was_shown_once", async () => {
+  const fake = await busy(pull(), answer([pull({ waiting: true })]));
+  await later();
+  const yes = screen.getByRole("button", { name: "Yes, when ready" });
+  await act(async () => { fireEvent.click(yes); fireEvent.click(yes); });
+  expect(fake.api.mergeLater.mock.calls).toEqual([[target, "squash"]]);
+  expect(fake.api.mergePull).not.toHaveBeenCalled();
+  expect(row()).toContain("Will merge when ready");
+  expect(screen.queryByRole("button", { name: /^Merge/ })).toBeNull();
+});
+
+test("says_it_waits_before_the_list_is_read_again", async () => {
+  const fake = await busy(pull());
+  fake.api.listPulls.mockImplementation(() => new Promise(() => {}));
+  await later();
+  await press("Yes, when ready");
+  expect(row()).toContain("Will merge when ready");
+});
+
+test("a_waiting_row_can_be_cancelled", async () => {
+  for (const more of [{}, { ready: true }]) {
+    const fake = await show(answer([pull({ waiting: true, ...more })]), answer([pull()]));
+    await open();
+    expect(row()).toContain("Will merge when ready");
+    expect(screen.queryByRole("button", { name: /^Merge/ })).toBeNull();
+    await press("Cancel merging pull request 12");
+    expect(fake.api.cancelMerge).toHaveBeenCalledWith("me/app", 12);
+    expect(fake.api.listPulls).toHaveBeenCalledTimes(2);
+    expect(row()).not.toContain("Will merge when ready");
+    cleanup();
+  }
+});
+
+test("a_cancel_that_came_too_late_says_so", async () => {
+  const fake = await show(answer([pull({ waiting: true })]), answer([pull()]));
+  fake.api.cancelMerge.mockResolvedValueOnce(false);
+  await open();
+  await press("Cancel merging pull request 12");
+  expect(screen.getByRole("alert").textContent).toBe("Too late to cancel. See the notification.");
+});
+
+test("a_cancel_that_was_not_saved_says_so", async () => {
+  const fake = await show(answer([pull({ waiting: true })]), answer([pull()]));
+  fake.api.cancelMerge.mockRejectedValueOnce("Cancelled, but this could not be saved.");
+  await open();
+  await press("Cancel merging pull request 12");
+  expect(screen.getByRole("alert").textContent).toBe("Cancelled, but this could not be saved.");
+  expect(row()).not.toContain("Will merge when ready");
+});
+
+test("a_merge_under_way_does_not_offer_to_wait", async () => {
+  const fake = await show(answer([ready()]));
+  fake.api.mergePull.mockImplementation(() => new Promise(() => {}));
+  await open();
+  await merge();
+  await press("Yes, merge");
+  await act(async () => fake.emit(snapshot([view({ headSha: "abc", status: "inProgress", conclusion: null })])));
+  expect(screen.queryByRole("button", { name: /when ready$/ })).toBeNull();
+});
+
+test("a_wait_that_cannot_be_saved_is_shown", async () => {
+  const fake = await busy(pull());
+  fake.api.mergeLater.mockRejectedValueOnce("Could not save this: the disk is full");
+  await later();
+  await press("Yes, when ready");
+  expect(screen.getByRole("alert").textContent).toBe("Could not save this: the disk is full");
+  expect(row()).not.toContain("Will merge when ready");
+});
+
+test("the_list_is_read_again_when_a_wait_ends", async () => {
+  const fake = await show(answer([pull({ waiting: true })]), answer());
+  await open();
+  await act(async () => fake.pullsChanged());
+  expect(screen.getByText("No open pull requests")).toBeTruthy();
 });

@@ -1,5 +1,5 @@
 //! Watches the open pull requests for the moment they can be merged.
-use crate::domain::pulls::{review_of, Pull, ReviewState, LISTED};
+use crate::domain::pulls::{review_of, Pull, ReviewState, Standing, LISTED};
 use crate::domain::quiet::silence;
 use crate::domain::ready::{checked, key, prune, untold, PullKey};
 use crate::domain::resting::Resting;
@@ -72,6 +72,8 @@ impl ReadyWatch {
         let quiet = silence(settings.quiet.as_ref(), settings.paused_until, self.clock.now(), self.clock.local_time()).is_some();
         let mut told = settings.told_ready.clone();
         prune(&mut told, &settings.watched, &whole, &open);
+        // Those get merged, and that is told.
+        ready.retain(|pull| !settings.waiting.iter().any(|w| w.covers(pull)));
         let new = untold(&ready, &mut told, &settings.mutes, quiet);
         if told != settings.told_ready {
             self.settings.remember(&mut |s| s.told_ready = told.clone());
@@ -84,7 +86,7 @@ impl ReadyWatch {
     /// `marked`: the runs of its commit had passed before. GitHub no longer calls it clean when
     /// one is run again.
     async fn look(&self, pull: &Pull, marked: bool) -> Result<bool, ApiError> {
-        Ok(self.pulls.state(&pull.repo, pull.number).await?.clean
+        Ok(self.pulls.state(&pull.repo, pull.number).await?.standing == Standing::Clean
             && review_of(&self.pulls.reviews(&pull.repo, pull.number).await?) != ReviewState::ChangesRequested
             && (marked || checked(&self.pulls.runs_of(&pull.repo, &pull.head_sha).await?)))
     }

@@ -18,7 +18,8 @@ re-run it without opening the browser.
 - **Copy the error**, ready to paste into an AI coding assistant, or search and save the full log.
 - **Did not start**: says when GitHub refused a run, for example because the spending limit is reached.
 - **Pull requests** in one list, with their checks and reviews, and a notification when one can be merged.
-- **Merge** a ready pull request from its row, after a question and a fresh check.
+- **Merge** a ready pull request from its row, after a question and a fresh check, or agree while its
+  checks run and have it merged when they pass.
 - **Insights**: this month's Actions usage and what it is heading for, what each workflow costs,
   self-hosted runners, and how often each workflow fails.
 - **Several GitHub accounts** at once, mute and quiet hours, light and dark mode.
@@ -49,7 +50,8 @@ not code-signed, so Windows may show "Windows protected your PC". If you trust i
 ## Update
 
 **Settings → About → Check for updates**. If there is a newer version, **Update and restart**
-installs it. Nothing is checked until you press the button.
+installs it, and what it changes is listed first. Nothing is checked until you press the button. After
+an update, the main window shows once what is new.
 
 ## Sign in
 
@@ -74,11 +76,12 @@ Then choose the repositories to watch.
   you ask for them. To run a workflow by hand it also reads the workflow files, branches and
   environments. It reads open pull requests, their reviews and whether they can be merged every
   2 minutes, also while the window is closed. It sends only re-run, cancel, run and
-  merge requests, when you ask. **Save** writes a log to your Downloads folder.
+  merge requests that you asked for. **Save** writes a log to your Downloads folder.
 - A pasted token is kept in Windows Credential Manager. A `gh` login is read when needed and is
   never saved by this app.
 - Settings (watched repositories, mutes, quiet hours, what was already notified, unused
-  re-run button codes, runs with a bell, pull requests told of as ready) are a JSON file in
+  re-run button codes, runs with a bell, pull requests told of as ready, pull requests to merge when
+  ready, merges being followed, notifications held back, the version whose news you saw) are a JSON file in
   `%APPDATA%\com.actionsmonitor.app\`. It contains no token.
   `costs.json` beside it keeps the minutes of this month's runs, so that they are read once.
 - **Copy** puts log text on your clipboard. GitHub hides saved secrets in logs, but check for
@@ -92,10 +95,19 @@ and review state. One that can be merged now says **Ready to merge**, and you ar
 new commit: its checks passed, it has no conflicts, it is no draft and nobody asked for changes. A
 pull request without any workflow run is not told of.
 
-ActPulse merges only when you press **Merge** and confirm. It asks GitHub again first, and merges
+ActPulse merges only what you confirmed. After **Merge** it asks GitHub again first, and merges
 nothing if the checks no longer pass, a commit was added, or the target branch changed. It merges in
 a way the repository allows: as one commit if it can, else with a merge commit, else by rebasing. A
 merge can start a deployment.
+
+While the checks run, **Merge when ready** agrees to a merge beforehand. ActPulse then looks every 2
+minutes and merges once every check has passed, after the same look at GitHub. It stops, and tells you
+why, when a check fails, a commit is added, the target branch changes, someone asks for changes, there
+is a conflict, or 2 hours have passed. **Cancel** takes it back. ActPulse has to be running; its window
+may be closed. During quiet hours or a pause it still merges, and tells you afterwards.
+
+After a merge made here, one notification says when everything it started has ended, and what passed or
+failed. It is about the workflows: a passed deployment workflow may have decided not to deploy.
 
 At the foot of the side bar, **Pause notifications** silences them for an hour or until 8:00 in the
 morning; failures still appear in the app.

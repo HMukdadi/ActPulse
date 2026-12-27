@@ -79,6 +79,8 @@ export interface PullRow {
   review: "approved" | "changesRequested" | "notReviewed";
   /** It could be merged at the last look. */
   ready: boolean;
+  /** It gets merged once its checks pass. */
+  waiting: boolean;
 }
 
 /** As one commit, with a merge commit, or by adding its commits. */
@@ -165,6 +167,8 @@ export interface Costs {
   again: { runs: number; minutes: number; cents: number | null };
   /** Ended runs whose job times have not been read. */
   uncounted: number;
+  /** Why GitHub's prices are missing. */
+  unpriced: string | null;
   partial: { repo: string; from: string }[];
   failed: { repo: string; reason: string }[];
 }

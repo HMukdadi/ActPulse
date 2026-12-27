@@ -26,6 +26,8 @@ pub enum ApiError {
     /// GitHub had it once and no longer keeps it.
     Gone,
     Offline,
+    /// A merge was sent, and may have happened.
+    Unclear,
     Other(String),
 }
 
@@ -95,8 +97,8 @@ pub trait PullSource: Send + Sync {
 pub trait Merger: Send + Sync {
     /// The way the repository merges.
     async fn way(&self, repo: &str) -> Result<Way, ApiError>;
-    /// Refused when its newest commit is another one.
-    async fn merge(&self, target: &Target, way: Way) -> Result<(), ApiError>;
+    /// Refused when its newest commit is another one. Gives the commit it made, if GitHub names it.
+    async fn merge(&self, target: &Target, way: Way) -> Result<Option<String>, ApiError>;
 }
 
 /// What GitHub bills an account for.
@@ -123,7 +125,7 @@ pub trait HistorySource: Send + Sync {
 #[async_trait]
 pub trait JobTimes: Send + Sync {
     /// Those of every attempt of a run that a machine took.
-    async fn job_times(&self, repo: &str, run_id: u64) -> Result<Vec<JobTime>, ApiError>;
+    async fn job_times(&self, repo: &str, run_id: u64) -> Result<Fetched<Vec<JobTime>>, ApiError>;
 }
 
 /// Keeps the minutes of runs, so that they are read once.
@@ -188,8 +190,8 @@ pub trait SettingsStore: Send + Sync {
     fn load(&self) -> Settings;
     /// Reads, changes and writes in one step, so concurrent changes are not lost.
     fn update(&self, change: &mut dyn FnMut(&mut Settings)) -> anyhow::Result<()>;
-    /// For what the app notes by itself: kept in memory if it cannot be written.
-    fn remember(&self, change: &mut dyn FnMut(&mut Settings)) {
-        let _ = self.update(change);
+    /// For what must hold at once: kept in memory if it cannot be written. True when it was written.
+    fn remember(&self, change: &mut dyn FnMut(&mut Settings)) -> bool {
+        self.update(change).is_ok()
     }
 }

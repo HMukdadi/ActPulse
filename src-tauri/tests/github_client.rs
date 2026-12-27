@@ -3,7 +3,7 @@ use actions_monitor_lib::domain::model::{Conclusion, Job, RunStatus};
 use actions_monitor_lib::github::client::GitHubClient;
 use actions_monitor_lib::domain::costs::{JobTime, System};
 use actions_monitor_lib::domain::merge::{Target, Way};
-use actions_monitor_lib::domain::pulls::{PullState, Verdict};
+use actions_monitor_lib::domain::pulls::{PullState, Standing, Verdict};
 use actions_monitor_lib::ports::{AccountApi, ApiError, Merger, PullSource, HistorySource, JobTimes, RunnerSource, UsageSource, RunControl, RunSource, TokenStore, WorkflowStarter};
 use serde_json::json;
 use std::sync::Arc;
@@ -443,13 +443,25 @@ async fn history_reads_pages_since_a_date_up_to_a_limit() {
 
 #[tokio::test]
 async fn reads_the_state_of_a_pull() {
-    for (state, clean) in [("clean", true), ("dirty", false), ("blocked", false), ("behind", false), ("unstable", false), ("unknown", false)] {
+    let states = [
+        (Some("clean"), Standing::Clean), (Some("dirty"), Standing::Conflict), (Some("unknown"), Standing::Checking), (None, Standing::Checking),
+        (Some("blocked"), Standing::Blocked), (Some("behind"), Standing::Blocked), (Some("unstable"), Standing::Blocked),
+    ];
+    for (state, standing) in states {
         let server = MockServer::start().await;
-        let body = json!({ "number": 12, "mergeable": null, "mergeable_state": state, "head": { "sha": "abc" }, "base": { "ref": "main" } });
+        let body = json!({ "number": 12, "state": "open", "mergeable": null, "mergeable_state": state, "head": { "sha": "abc" }, "base": { "ref": "main" } });
         Mock::given(path("/repos/me/app/pulls/12")).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
-        let expected = PullState { clean, head_sha: "abc".into(), base: "main".into() };
-        assert_eq!(client(&server).state("me/app", 12).await, Ok(expected), "{state}");
+        let expected = PullState { open: true, standing, head_sha: "abc".into(), base: "main".into() };
+        assert_eq!(client(&server).state("me/app", 12).await, Ok(expected), "{state:?}");
     }
+}
+
+#[tokio::test]
+async fn a_closed_pull_is_not_open() {
+    let server = MockServer::start().await;
+    let body = json!({ "number": 12, "state": "closed", "mergeable_state": "unknown", "head": { "sha": "abc" }, "base": { "ref": "main" } });
+    Mock::given(path("/repos/me/app/pulls/12")).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+    assert!(!client(&server).state("me/app", 12).await.unwrap().open);
 }
 
 fn target() -> Target {
@@ -457,7 +469,7 @@ fn target() -> Target {
 }
 
 /// What a merge gives when GitHub answers this. It is sent exactly once.
-async fn merged(answer: ResponseTemplate) -> Result<(), ApiError> {
+async fn merged(answer: ResponseTemplate) -> Result<Option<String>, ApiError> {
     let server = MockServer::start().await;
     Mock::given(method("PUT")).and(path("/repos/me/app/pulls/12/merge"))
         .and(body_json(json!({ "sha": "abc", "merge_method": "squash" })))
@@ -465,11 +477,12 @@ async fn merged(answer: ResponseTemplate) -> Result<(), ApiError> {
     client(&server).merge(&target(), Way::Squash).await
 }
 
-const PERHAPS: &str = "It may have been merged. Look on GitHub before you try again.";
-
 #[tokio::test]
 async fn merges_with_the_commit_and_the_way() {
-    assert_eq!(merged(ResponseTemplate::new(200).set_body_json(json!({ "merged": true }))).await, Ok(()));
+    assert_eq!(merged(ResponseTemplate::new(200).set_body_json(json!({ "merged": true, "sha": "made" }))).await, Ok(Some("made".into())));
+    // It was merged, even if GitHub does not say how.
+    assert_eq!(merged(ResponseTemplate::new(200).set_body_json(json!({ "merged": true }))).await, Ok(None));
+    assert_eq!(merged(ResponseTemplate::new(200).set_body_string("?")).await, Ok(None));
 }
 
 #[tokio::test]
@@ -489,7 +502,7 @@ async fn a_token_that_may_not_merge_is_refused() {
 #[tokio::test]
 async fn a_merge_without_a_clear_answer_may_have_happened() {
     for status in [500, 502, 504] {
-        assert_eq!(merged(ResponseTemplate::new(status)).await, Err(ApiError::Other(PERHAPS.into())), "{status}");
+        assert_eq!(merged(ResponseTemplate::new(status)).await, Err(ApiError::Unclear), "{status}");
     }
 }
 
@@ -503,7 +516,7 @@ async fn a_merge_whose_connection_drops_may_have_happened() {
         tokio::io::AsyncReadExt::read(&mut socket, &mut [0; 1024]).await.unwrap();
     });
     let got = GitHubClient::new(address.clone(), Arc::new(Token)).merge(&target(), Way::Squash).await;
-    assert_eq!(got, Err(ApiError::Other(PERHAPS.into())));
+    assert_eq!(got, Err(ApiError::Unclear));
     server.await.unwrap();
     // Nobody is there: then nothing was sent.
     assert_eq!(GitHubClient::new(address, Arc::new(Token)).merge(&target(), Way::Squash).await, Err(ApiError::Offline));
@@ -548,7 +561,7 @@ async fn reads_every_attempts_job_times() {
     });
     let next = format!("<{}/repos/me/app/actions/runs/7/jobs?page=2>; rel=\"next\"", server.uri());
     Mock::given(path("/repos/me/app/actions/runs/7/jobs")).and(query_param("page", "2"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "jobs": [
+        .respond_with(ResponseTemplate::new(200).insert_header("x-ratelimit-remaining", "900").set_body_json(json!({ "jobs": [
             job(5, &["my-label"], "Default", "11:00:00", "11:01:00"),
             job(6, &["self-hosted", "linux"], "Mine", "11:00:00", "11:02:00"),
             { "id": 8, "name": "skipped", "runner_id": null, "labels": ["ubuntu-latest"], "started_at": "2026-12-22T11:00:00Z", "completed_at": "2026-12-22T11:05:00Z" },
@@ -564,7 +577,9 @@ async fn reads_every_attempts_job_times() {
         ]})))
         .mount(&server).await;
     let time = |secs, system, own| JobTime { secs, system, own };
-    assert_eq!(client(&server).job_times("me/app", 7).await.unwrap(), [
+    let got = client(&server).job_times("me/app", 7).await.unwrap();
+    assert_eq!(got.remaining, 900);
+    assert_eq!(got.data, [
         time(90, System::Linux, false), time(10, System::Windows, false), time(60, System::Other, true), time(120, System::Linux, true),
     ]);
 }

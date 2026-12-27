@@ -6,6 +6,7 @@ pub mod domain;
 pub mod engine;
 pub mod files;
 pub mod github;
+pub mod merge_watch;
 pub mod merging;
 pub mod notices;
 pub mod ports;
@@ -28,6 +29,7 @@ use crate::github::client::GitHubClient;
 use crate::ports::{AccountApi, RunSource, SettingsStore, TokenStore, TokenVault, WorkflowStarter};
 use crate::cost_store::JsonCosts;
 use crate::domain::costs::Sources;
+use crate::merge_watch::MergeWatch;
 use crate::merging::Merging;
 use crate::ready_watch::ReadyWatch;
 use crate::settings::JsonSettings;
@@ -112,6 +114,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             updates::check_update,
             updates::install_update,
+            updates::updated_from,
+            updates::news_seen,
             commands::get_snapshot,
             commands::take_view,
             commands::links_work,
@@ -132,6 +136,8 @@ pub fn run() {
             commands::list_pulls,
             commands::merge_way,
             commands::merge_pull,
+            commands::merge_later,
+            commands::cancel_merge,
             commands::list_minutes,
             commands::list_runners,
             commands::list_trends,
@@ -179,6 +185,10 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let settings: Arc<dyn SettingsStore> =
         Arc::new(JsonSettings::new(app.path().app_config_dir()?.join("settings.json")));
     apply_theme(app, settings.load().theme);
+    // A new user has not seen another version.
+    if settings.load().is_new() {
+        updates::note_version(app, settings.as_ref());
+    }
     let vault: Arc<dyn TokenVault> = Arc::new(SystemVault);
     let tokens = vault.clone();
     let router = Arc::new(Router::new(
@@ -197,14 +207,15 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let notifier = Arc::new(ToastNotifier::new(app.config().identifier.clone(), settings.clone(), on_click));
     let watch = Watch::new(usage.clone(), runners.clone(), Arc::new(SystemClock), notifier.clone(), settings.clone());
     let ready = Arc::new(ReadyWatch::new(pulls.clone(), Arc::new(SystemClock), notifier.clone(), settings.clone()));
-    let merging = Merging::new(pulls.clone(), router.clone());
+    let merging = Arc::new(Merging::new(pulls.clone(), router.clone()));
+    let merges = Arc::new(MergeWatch::new(merging.clone(), pulls.clone(), Arc::new(SystemClock), notifier.clone(), settings.clone()));
     let engine = Arc::new(Engine::new(source.clone(), router.clone(), Arc::new(SystemClock), notifier, settings.clone()));
 
     let history: Arc<dyn HistorySource> = router.clone();
     let store = Arc::new(JsonCosts(app.path().app_config_dir()?.join("costs.json")));
     let costs = Sources { jobs: router.clone(), usage: usage.clone(), store };
 
-    app.manage(AppState { engine, source, starter, pulls, ready, merging, usage, runners, history, trends: Default::default(), costs, known_costs: Default::default(), last_minutes: Default::default(), last_runners: Default::default(), accounts, router, settings, latest: Mutex::new(None), asked: Mutex::new(None), wake: Notify::new(), hurry_until: Mutex::new(None) });
+    app.manage(AppState { engine, source, starter, pulls, ready, merging, merges, usage, runners, history, trends: Default::default(), costs, known_costs: Default::default(), last_minutes: Default::default(), last_runners: Default::default(), accounts, router, settings, latest: Mutex::new(None), asked: Mutex::new(None), wake: Notify::new(), hurry_until: Mutex::new(None) });
     tray::create(app)?;
     tauri::async_runtime::spawn(check_forever(app.clone()));
     tauri::async_runtime::spawn(watch_forever(app.clone(), watch));
@@ -263,6 +274,10 @@ async fn watch_pulls_forever(app: AppHandle) {
     loop {
         let known = state.settings.load().accounts.is_some();
         if known {
+            if state.merges.check().await {
+                state.hurry();
+                let _ = app.emit("pulls-changed", ());
+            }
             state.ready.check().await;
         }
         tokio::time::sleep(if known { PULLS_EVERY } else { UNTIL_ACCOUNTS }).await;

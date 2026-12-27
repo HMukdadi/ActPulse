@@ -1,6 +1,6 @@
 use actions_monitor_lib::domain::merge::{Target, Way};
 use actions_monitor_lib::domain::model::*;
-use actions_monitor_lib::domain::pulls::{Pull, PullState, Review, Verdict};
+use actions_monitor_lib::domain::pulls::{Pull, PullState, Review, Standing, Verdict};
 use actions_monitor_lib::merging::Merging;
 use actions_monitor_lib::ports::*;
 use async_trait::async_trait;
@@ -12,7 +12,7 @@ struct GitHub {
     state: Result<PullState, ApiError>,
     reviews: Result<Vec<Review>, ApiError>,
     runs: Result<Vec<Run>, ApiError>,
-    answer: Result<(), ApiError>,
+    answer: Result<Option<String>, ApiError>,
     merged: Mutex<Vec<(Target, Way)>>,
 }
 
@@ -25,18 +25,22 @@ fn run(conclusion: Option<Conclusion>) -> Run {
 }
 
 fn state() -> PullState {
-    PullState { clean: true, head_sha: "abc".into(), base: "main".into() }
+    PullState { open: true, standing: Standing::Clean, head_sha: "abc".into(), base: "main".into() }
 }
 
 fn ready() -> GitHub {
-    GitHub { state: Ok(state()), reviews: Ok(vec![]), runs: Ok(vec![run(Some(Conclusion::Success))]), answer: Ok(()), merged: Mutex::default() }
+    GitHub { state: Ok(state()), reviews: Ok(vec![]), runs: Ok(vec![run(Some(Conclusion::Success))]), answer: Ok(Some("made".into())), merged: Mutex::default() }
 }
 
 #[async_trait]
 impl PullSource for GitHub {
     async fn open_pulls(&self, _: &str) -> Result<Vec<Pull>, ApiError> { unreachable!() }
     async fn reviews(&self, _: &str, _: u64) -> Result<Vec<Review>, ApiError> { self.reviews.clone() }
-    async fn state(&self, _: &str, _: u64) -> Result<PullState, ApiError> { self.state.clone() }
+    async fn state(&self, _: &str, _: u64) -> Result<PullState, ApiError> {
+        let merged = !self.merged.lock().unwrap().is_empty();
+        tokio::task::yield_now().await;
+        self.state.clone().map(|state| PullState { open: state.open && !merged, ..state })
+    }
     async fn runs_of(&self, _: &str, sha: &str) -> Result<Vec<Run>, ApiError> {
         assert_eq!(sha, "abc");
         self.runs.clone()
@@ -46,7 +50,7 @@ impl PullSource for GitHub {
 #[async_trait]
 impl Merger for GitHub {
     async fn way(&self, _: &str) -> Result<Way, ApiError> { Ok(Way::Squash) }
-    async fn merge(&self, target: &Target, way: Way) -> Result<(), ApiError> {
+    async fn merge(&self, target: &Target, way: Way) -> Result<Option<String>, ApiError> {
         self.merged.lock().unwrap().push((target.clone(), way));
         self.answer.clone()
     }
@@ -57,16 +61,27 @@ fn target() -> Target {
 }
 
 /// The answer, and what was sent.
-async fn merge(github: GitHub) -> (Result<(), String>, Vec<(Target, Way)>) {
+async fn merge(github: GitHub) -> (Result<Option<String>, String>, Vec<(Target, Way)>) {
     let github = Arc::new(github);
-    let got = Merging::new(github.clone(), github.clone()).merge(&target(), Way::Squash).await;
+    let got = Merging::new(github.clone(), github.clone()).merge(&target(), Way::Squash).await.map_err(|e| e.why);
     let sent = github.merged.lock().unwrap().clone();
     (got, sent)
 }
 
 #[tokio::test]
 async fn merges_once_when_all_is_well() {
-    assert_eq!(merge(ready()).await, (Ok(()), vec![(target(), Way::Squash)]));
+    assert_eq!(merge(ready()).await, (Ok(Some("made".into())), vec![(target(), Way::Squash)]));
+}
+
+#[tokio::test]
+async fn two_at_once_send_one() {
+    let github = Arc::new(ready());
+    let merging = Merging::new(github.clone(), github.clone());
+    let target = target();
+    let (one, two) = tokio::join!(merging.merge(&target, Way::Squash), merging.merge(&target, Way::Squash));
+    assert!(one.is_ok());
+    assert_eq!(two.unwrap_err().why, "It was closed or merged on GitHub.");
+    assert_eq!(github.merged.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -77,7 +92,10 @@ async fn never_merges_past_a_hurdle() {
     let cases = [
         (GitHub { state: Ok(PullState { head_sha: "new".into(), ..state() }), ..ready() }, changed),
         (GitHub { state: Ok(PullState { base: "release".into(), ..state() }), ..ready() }, changed),
-        (GitHub { state: Ok(PullState { clean: false, ..state() }), ..ready() }, "GitHub says it cannot be merged now."),
+        (GitHub { state: Ok(PullState { open: false, ..state() }), ..ready() }, "It was closed or merged on GitHub."),
+        (GitHub { state: Ok(PullState { standing: Standing::Blocked, ..state() }), ..ready() }, "GitHub says it cannot be merged now."),
+        (GitHub { state: Ok(PullState { standing: Standing::Conflict, ..state() }), ..ready() }, "It has a conflict."),
+        (GitHub { state: Ok(PullState { standing: Standing::Checking, ..state() }), ..ready() }, "GitHub is still checking it. Try again in a moment."),
         (GitHub { reviews: Ok(asked), ..ready() }, "Someone asked for changes."),
         (GitHub { runs: Ok(vec![run(Some(Conclusion::Failure))]), ..ready() }, unchecked),
         (GitHub { runs: Ok(vec![run(None)]), ..ready() }, unchecked),

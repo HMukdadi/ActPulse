@@ -630,6 +630,7 @@ pub fn explain(error: ApiError) -> String {
         ApiError::NotFound => "Not found. Check that the repository exists and your token can see it.".into(),
         ApiError::Gone => "GitHub no longer keeps this.".into(),
         ApiError::Offline => "No connection to GitHub.".into(),
+        ApiError::Unclear => "It may have been merged. Look on GitHub before you try again.".into(),
         ApiError::Other(message) => message,
     }
 }
@@ -642,7 +643,7 @@ mod tests {
     fn every_error_reads_as_a_sentence() {
         let all = [
             ApiError::Unauthorized, ApiError::NoToken, ApiError::RateLimited { reset: DateTime::UNIX_EPOCH },
-            ApiError::Forbidden, ApiError::NotFound, ApiError::Gone, ApiError::Offline,
+            ApiError::Forbidden, ApiError::NotFound, ApiError::Gone, ApiError::Offline, ApiError::Unclear,
         ];
         for error in all {
             let said = explain(error.clone());

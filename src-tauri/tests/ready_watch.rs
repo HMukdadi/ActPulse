@@ -1,7 +1,9 @@
 use actions_monitor_lib::domain::link::Link;
+use actions_monitor_lib::domain::merge::{Target, Way};
 use actions_monitor_lib::domain::model::*;
-use actions_monitor_lib::domain::pulls::{Pull, PullState, Review, Verdict};
+use actions_monitor_lib::domain::pulls::{Pull, PullState, Review, Standing, Verdict};
 use actions_monitor_lib::domain::settings::Settings;
+use actions_monitor_lib::domain::waiting::Waiting;
 use actions_monitor_lib::ports::*;
 use actions_monitor_lib::ready_watch::ReadyWatch;
 use async_trait::async_trait;
@@ -61,7 +63,8 @@ impl PullSource for GitHub {
     }
     async fn state(&self, _: &str, number: u64) -> Result<PullState, ApiError> {
         let Entry { pull, clean, .. } = self.find(|p| p.number == number);
-        Ok(PullState { clean: clean?, head_sha: pull.head_sha, base: pull.base })
+        let standing = if clean? { Standing::Clean } else { Standing::Conflict };
+        Ok(PullState { open: true, standing, head_sha: pull.head_sha, base: pull.base })
     }
     async fn runs_of(&self, repo: &str, sha: &str) -> Result<Vec<Run>, ApiError> {
         Ok(self.find(|p| p.head_sha == sha).runs.into_iter().map(|conclusion| Run {
@@ -213,6 +216,17 @@ async fn only_the_newest_twenty_are_looked_at() {
     let w = World::new((1..=30).map(|n| Entry { clean: Ok(false), ..entry(n) }).collect());
     w.check().await;
     assert_eq!(*w.github.asked.lock().unwrap(), 20);
+}
+
+#[tokio::test]
+async fn one_that_is_waited_for_is_not_told_as_ready() {
+    let w = World::new(vec![entry(1)]);
+    let target = Target { repo: "me/app".into(), number: 1, sha: "sha1".into(), base: "main".into() };
+    w.settings.0.lock().unwrap().waiting = vec![Waiting { target, way: Way::Squash, since: noon() }];
+    assert!(w.check().await.is_empty() && w.marked());
+    // Cancelled, it is news.
+    w.settings.0.lock().unwrap().waiting.clear();
+    assert_eq!(w.check().await, [READY]);
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ use crate::domain::model::{Conclusion, Run, RunKey, RunStatus};
 use crate::domain::pulls::RepoFailure;
 use crate::domain::resting::Resting;
 use crate::domain::trends::{Histories, Partial};
-use crate::domain::usage::{is_run_time, UsageItem};
+use crate::domain::usage::{is_run_time, unread, UsageItem};
 use crate::ports::{ApiError, CostStore, JobTimes, UsageSource};
 use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ use tokio::task::JoinSet;
 const ROUND: usize = 400;
 /// Requests under way at the same time.
 const AT_ONCE: usize = 6;
+/// Requests of an account left for the rest of the app.
+const SPARE: u32 = 1000;
 
 /// What a job runs on. GitHub's prices differ by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -204,6 +206,8 @@ pub struct Costs {
     pub again: Again,
     /// Ended runs whose jobs have not been read.
     pub uncounted: u32,
+    /// Why GitHub's prices are missing.
+    pub unpriced: Option<String>,
     pub partial: Vec<Partial>,
     pub old: Vec<Old>,
     pub failed: Vec<RepoFailure>,
@@ -240,11 +244,11 @@ pub async fn gather(sources: &Sources, histories: Histories, accounts: (&[Accoun
         let listed: HashSet<RunKey> = found.iter().flat_map(|(_, history)| &history.runs).map(Run::key).collect();
         spent.retain(|key, _| listed.contains(key));
     }
-    let mut unread: Vec<Run> = found.iter().flat_map(|(_, history)| &history.runs).filter(|r| costs_time(r) && !spent.contains_key(&r.key())).cloned().collect();
-    unread.sort_by_key(|r| Reverse((r.created_at, r.id)));
-    let missing = unread.len();
-    unread.truncate(ROUND);
-    let (read, lost) = read_jobs(&sources.jobs, unread, accounts.1).await;
+    let mut waiting: Vec<Run> = found.iter().flat_map(|(_, history)| &history.runs).filter(|r| costs_time(r) && !spent.contains_key(&r.key())).cloned().collect();
+    waiting.sort_by_key(|r| Reverse((r.created_at, r.id)));
+    let missing = waiting.len();
+    waiting.truncate(ROUND);
+    let (read, lost) = read_jobs(&sources.jobs, waiting, accounts.1).await;
     offline |= lost;
     let uncounted = (missing - read.len()) as u32;
     spent.extend(read);
@@ -256,12 +260,15 @@ pub async fn gather(sources: &Sources, histories: Histories, accounts: (&[Accoun
 
     known.billed.retain(|_, at| this_month(at));
     let mut billed: HashMap<&str, Option<Vec<UsageItem>>> = HashMap::new();
-    let (mut rows, mut twice) = (Vec::new(), Again::default());
+    let (mut rows, mut twice, mut unpriced) = (Vec::new(), Again::default(), None);
     for (repo, history) in &found {
         // GitHub tells an account only about its own repositories.
         let payer = accounts.0.iter().find(|a| repo.split('/').next().is_some_and(|owner| owner.eq_ignore_ascii_case(&a.login)));
         if let Some(payer) = payer && !billed.contains_key(payer.id.as_str()) {
             let answer = known.billed.answer(&payer.id, sources.usage.usage(payer, now.year(), now.month()).await, now);
+            if answer.data.is_none() {
+                unpriced = unpriced.or(answer.error.map(|error| unread(error, payer)));
+            }
             billed.insert(&payer.id, answer.data);
         }
         let rates = payer.and_then(|payer| rates(billed[payer.id.as_str()].as_deref()?, repo));
@@ -270,7 +277,7 @@ pub async fn gather(sources: &Sources, histories: Histories, accounts: (&[Accoun
         twice = twice.and(again);
     }
     sort(&mut rows);
-    Costs { rows, again: twice, uncounted, partial, old, failed, offline }
+    Costs { rows, again: twice, uncounted, unpriced, partial, old, failed, offline }
 }
 
 /// Whether its jobs can have taken time, and will take no more.
@@ -293,7 +300,12 @@ async fn read_jobs(jobs: &Arc<dyn JobTimes>, runs: Vec<Run>, owners: &HashMap<St
         }
         let Some(ended) = under_way.join_next().await else { return (read, lost) };
         match ended {
-            Ok((Ok(times), run)) => read.push((run.key(), spent(&times))),
+            Ok((Ok(times), run)) => {
+                read.push((run.key(), spent(&times.data)));
+                if times.remaining < SPARE {
+                    resting.note(&run.repo, &ApiError::RateLimited { reset: times.reset });
+                }
+            }
             Ok((Err(error), run)) => {
                 lost |= error == ApiError::Offline;
                 resting.note(&run.repo, &error);
@@ -310,6 +322,7 @@ mod tests {
     use crate::domain::accounts::Source;
     use crate::domain::model::{sample::{now, run, running}, Conclusion::*};
     use crate::domain::trends::History;
+    use crate::ports::Fetched;
     use async_trait::async_trait;
     use chrono::Duration;
     use std::sync::Mutex;
@@ -419,19 +432,22 @@ mod tests {
     struct GitHub {
         asked: Mutex<Vec<u64>>,
         refusing: Mutex<HashMap<u64, ApiError>>,
-        no_billing: bool,
+        billing: Mutex<Option<ApiError>>,
+        /// Requests left; many unless named.
+        left: HashMap<&'static str, u32>,
     }
     #[async_trait]
     impl JobTimes for GitHub {
-        async fn job_times(&self, _: &str, run_id: u64) -> Result<Vec<JobTime>, ApiError> {
+        async fn job_times(&self, repo: &str, run_id: u64) -> Result<Fetched<Vec<JobTime>>, ApiError> {
             self.asked.lock().unwrap().push(run_id);
-            self.refusing.lock().unwrap().get(&run_id).cloned().map_or(Ok(vec![job(120)]), Err)
+            self.refusing.lock().unwrap().get(&run_id).cloned().map_or(Ok(()), Err)?;
+            Ok(Fetched { data: vec![job(120)], remaining: self.left.get(repo).copied().unwrap_or(5000), reset: now() })
         }
     }
     #[async_trait]
     impl UsageSource for GitHub {
         async fn usage(&self, _: &Account, _: i32, _: u32) -> Result<Vec<UsageItem>, ApiError> {
-            if self.no_billing { Err(ApiError::Forbidden) } else { Ok(vec![billed("Actions Linux", 100.0, 1.0)]) }
+            self.billing.lock().unwrap().clone().map_or(Ok(vec![billed("Actions Linux", 100.0, 1.0)]), Err)
         }
     }
     #[derive(Default)]
@@ -540,12 +556,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn leaves_requests_for_the_rest_of_the_app() {
+        let runs: Vec<Run> = (1..=100).map(|id| run(id, Success, 5)).collect();
+        for (left, most) in [(999, AT_ONCE), (1000, 100)] {
+            let mut w = World::new(GitHub { left: HashMap::from([("me/app", left)]), ..GitHub::default() });
+            let costs = w.gather(&runs).await;
+            let read = w.asked().len();
+            assert!(read <= most && read + costs.uncounted as usize == 100, "{left}: {read}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_accounts_limit_does_not_stop_another() {
+        let github: Arc<dyn JobTimes> = Arc::new(GitHub { left: HashMap::from([("me/app", 10)]), ..GitHub::default() });
+        let owners = HashMap::from([("me/app".to_string(), "a1".to_string()), ("work/app".to_string(), "a2".to_string())]);
+        let runs = (1..=100).map(|id| Run { repo: if id % 2 == 0 { "me/app" } else { "work/app" }.into(), ..run(id, Success, 5) }).collect();
+        let (read, _) = read_jobs(&github, runs, &owners).await;
+        assert_eq!(read.iter().filter(|((id, _), _)| id % 2 == 1).count(), 50);
+        assert!(read.len() < 100);
+    }
+
+    #[tokio::test]
     async fn no_price_gives_minutes_only() {
-        let mut w = World::new(GitHub { no_billing: true, ..GitHub::default() });
-        assert_eq!(w.gather(&[run(1, Success, 5)]).await.rows[0].cents, None);
+        let mut w = World::new(GitHub { billing: Mutex::new(Some(ApiError::Forbidden)), ..GitHub::default() });
+        let costs = w.gather(&[run(1, Success, 5)]).await;
+        assert_eq!(costs.rows[0].cents, None);
+        assert_eq!(costs.unpriced.as_deref(), Some("Billing needs the token permission \"Plan: Read-only\"."));
         // Billed to somebody else, although one of the user's own has the same name.
         let mut w = World::new(GitHub::default());
-        assert_eq!(w.gather_of("work/app", &[run(1, Success, 5)]).await.rows[0].cents, None);
+        let costs = w.gather_of("work/app", &[run(1, Success, 5)]).await;
+        assert_eq!((costs.rows[0].cents, costs.unpriced), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_kept_price_needs_no_reason() {
+        let mut w = World::new(GitHub::default());
+        w.gather(&[run(1, Success, 5)]).await;
+        *w.github.billing.lock().unwrap() = Some(ApiError::Offline);
+        let costs = w.gather(&[run(1, Success, 5)]).await;
+        assert_eq!((costs.rows[0].cents, costs.unpriced), (Some(2), None));
     }
 
     #[tokio::test]

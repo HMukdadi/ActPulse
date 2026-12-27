@@ -4,7 +4,10 @@ use crate::domain::link::Link;
 use crate::domain::model::{Conclusion, Run, RunKey, RunStatus};
 use crate::domain::pulls::Pull;
 use crate::domain::refused::{Refused, Why};
+use crate::domain::merge::Target;
 use crate::domain::slow::Slow;
+use crate::domain::through::{Followed, Summary};
+use crate::domain::told::Told;
 use crate::ports::Notice;
 use chrono::Duration;
 
@@ -63,12 +66,51 @@ pub fn ready(found: &[Pull]) -> Option<Notice> {
     let (title, body) = match found {
         [] => return None,
         [one] => {
-            let name = one.repo.split('/').next_back().unwrap_or_default();
-            ("Ready to merge".into(), format!("{name} #{}: {}", one.number, one.title))
+            ("Ready to merge".into(), format!("{}: {}", short(&one.repo, one.number), one.title))
         }
         many => (format!("{} pull requests are ready to merge", many.len()), "Open ActPulse to see them.".into()),
     };
     Some(Notice { title, body, open: Link::Pulls, rerun: None })
+}
+
+/// A pull request without its owner, such as "app #12".
+fn short(repo: &str, number: u64) -> String {
+    format!("{} #{number}", repo.split('/').next_back().unwrap_or_default())
+}
+
+pub fn merged(target: &Target) -> Told {
+    Told { title: format!("Merged {} into {}", short(&target.repo, target.number), target.base), body: "Its checks passed.".into(), run: None }
+}
+
+pub fn not_merged(target: &Target, why: &str) -> Told {
+    Told { title: format!("{} was not merged", short(&target.repo, target.number)), body: why.into(), run: None }
+}
+
+pub fn perhaps_merged(target: &Target) -> Told {
+    let body = "GitHub gave no clear answer. Look there before you try again.".into();
+    Told { title: format!("{} may have been merged", short(&target.repo, target.number)), body, run: None }
+}
+
+/// Everything a merge started has ended. It says what passed, not that anything is live.
+pub fn through(followed: &Followed, summary: &Summary) -> Told {
+    let part = |names: &[String], how| (!names.is_empty()).then(|| format!("{} {how}.", listed(names)));
+    let body: Vec<String> = [part(&summary.failed, "failed"), part(&summary.passed, "passed")].into_iter().flatten().collect();
+    let failure = if summary.failed.is_empty() { "" } else { ", with a failure" };
+    Told { title: format!("{} is through{failure}", short(&followed.repo, followed.number)), body: body.join(" "), run: Some(summary.newest) }
+}
+
+/// "A", "A and B", "A, B and C".
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// `told` as a notification.
+pub fn of(told: Told) -> Notice {
+    Notice { title: told.title, body: told.body, open: told.run.map_or(Link::Pulls, Link::Run), rerun: None }
 }
 
 fn not_started(run: &Run, why: &Why) -> Notice {
@@ -186,6 +228,20 @@ mod tests {
         assert_eq!(told(std::slice::from_ref(&one)), Some(("Ready to merge".into(), "app #12: Add login".into(), Link::Pulls, None)));
         assert_eq!(told(&[one.clone(), one]), Some(("2 pull requests are ready to merge".into(), "Open ActPulse to see them.".into(), Link::Pulls, None)));
         assert_eq!(told(&[]), None);
+    }
+
+    #[test]
+    fn a_merge_that_is_through_names_what_failed_first() {
+        let followed = Followed { repo: "me/app".into(), number: 12, sha: "abc".into(), since: now() };
+        let told = |passed: &[&str], failed: &[&str]| {
+            let names = |all: &[&str]| all.iter().map(|n| n.to_string()).collect();
+            let told = through(&followed, &Summary { passed: names(passed), failed: names(failed), newest: (3, 1) });
+            (told.title, told.body)
+        };
+        let is = |title: &str, body: &str| (title.to_string(), body.to_string());
+        assert_eq!(told(&["CI", "Deploy to VPS"], &[]), is("app #12 is through", "CI and Deploy to VPS passed."));
+        assert_eq!(told(&["CI"], &["Deploy to VPS"]), is("app #12 is through, with a failure", "Deploy to VPS failed. CI passed."));
+        assert_eq!(told(&["A", "B", "C"], &[]), is("app #12 is through", "A, B and C passed."));
     }
 
     #[test]

@@ -62,6 +62,9 @@ const count = (value: number) => value.toLocaleString("en-US");
 
 const dollars = (cents: number) => `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+/** For something that did cost, however little. */
+const price = (cents: number) => (cents === 0 ? "under $0.01" : dollars(cents));
+
 function Used({ cents, included }: { cents: number; included: number }) {
   if (included === 0) return <strong>{dollars(cents)} used</strong>;
   return <strong className={cents >= included * 100 ? "over" : undefined}>{dollars(cents)} of ${count(included)}</strong>;
@@ -102,25 +105,26 @@ function CostSection({ active, asked, label, now }: { active: boolean; asked: st
   );
 }
 
-function CostCards({ costs: { rows, again, uncounted, partial, old, failed }, label, now }: { costs: Costs; label: (repo: string) => string; now: number }) {
+function CostCards({ costs: { rows, again, uncounted, unpriced, partial, old, failed }, label, now }: { costs: Costs; label: (repo: string) => string; now: number }) {
   return (
     <>
       <OldNotes old={old} label={label} now={now} />
       {failed.map(({ repo, reason }) => <p className="banner" role="alert" key={repo}>{repo}: {reason}</p>)}
       <PartialNotes partial={partial} label={label} />
       {uncounted > 0 && <p className="hint">{counted(uncounted, "run")} {uncounted === 1 ? "is" : "are"} not counted yet.</p>}
+      {unpriced && <p className="hint">No prices: {unpriced}</p>}
       {rows.length > 0 && (
         <div className="card">
           {rows.map(({ repo, workflow, runs, minutes, cents }) => (
             <div className="item" key={`${repo} ${workflow}`}>
               <span className="what"><b>{workflow}</b><span>{label(repo)} · {counted(runs, "run")} · {counted(minutes, "minute")}</span></span>
-              {cents !== null && <strong>{dollars(cents)}</strong>}
+              {cents !== null && <strong>{price(cents)}</strong>}
             </div>
           ))}
         </div>
       )}
       {again.runs > 0 && (
-        <p className="hint">Same code tested again: {counted(again.minutes, "minute")} in {counted(again.runs, "run")}{again.cents !== null && `, about ${dollars(again.cents)}`}.</p>
+        <p className="hint">Same code tested again: {counted(again.minutes, "minute")} in {counted(again.runs, "run")}{again.cents !== null && `, ${again.cents === 0 ? "" : "about "}${price(again.cents)}`}.</p>
       )}
       {rows.length > 0 && <p className="hint">Worked out from job times. GitHub bills only per repository.</p>}
       {rows.length === 0 && failed.length === 0 && uncounted === 0 && <p className="hint">Nothing used GitHub's machines this month.</p>}

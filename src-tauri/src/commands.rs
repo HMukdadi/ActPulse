@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use crate::domain::settings::Theme;
+use crate::merge_watch::MergeWatch;
 use crate::merging::Merging;
 use crate::ready_watch::ReadyWatch;
 use crate::shell::window::apply_theme;
@@ -54,7 +55,8 @@ pub struct AppState {
     pub starter: Arc<dyn WorkflowStarter>,
     pub pulls: Arc<dyn PullSource>,
     pub ready: Arc<ReadyWatch>,
-    pub merging: Merging,
+    pub merging: Arc<Merging>,
+    pub merges: Arc<MergeWatch>,
     pub usage: Arc<dyn UsageSource>,
     pub runners: Arc<dyn RunnerSource>,
     pub history: Arc<dyn HistorySource>,
@@ -380,6 +382,7 @@ pub async fn list_pulls(state: State<'_, AppState>) -> Result<Pulls, String> {
     let mut found = pulls::gather(state.pulls.as_ref(), &watched).await;
     for row in &mut found.rows {
         row.ready = state.ready.is_ready(&row.pull);
+        row.waiting = state.merges.is_waiting(&row.pull);
     }
     Ok(found)
 }
@@ -391,10 +394,25 @@ pub async fn merge_way(state: State<'_, AppState>, repo: String) -> Result<Way, 
 
 #[tauri::command]
 pub async fn merge_pull(state: State<'_, AppState>, target: Target, way: Way) -> Result<(), String> {
+    // First, so that it is not merged a second time when its checks pass.
+    // If that cannot be saved, a later look finds this one merged.
+    let _ = state.merges.cancel(&target.repo, target.number);
     let merged = state.merging.merge(&target, way).await;
     // Also when the answer was unclear.
     state.hurry();
-    merged
+    state.merges.follow(&target, merged.map_err(|refusal| refusal.why)?);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn merge_later(state: State<'_, AppState>, target: Target, way: Way) -> Result<(), String> {
+    state.merges.wait_for(target, way).map_err(|error| format!("Could not save this: {error}"))
+}
+
+/// False when it was already being merged.
+#[tauri::command]
+pub async fn cancel_merge(state: State<'_, AppState>, repo: String, number: u64) -> Result<bool, String> {
+    state.merges.cancel(&repo, number)
 }
 
 #[tauri::command]

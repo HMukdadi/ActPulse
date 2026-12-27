@@ -1,4 +1,5 @@
 //! Open pull requests, and what their checks and reviews add up to.
+use crate::engine::explain;
 use crate::ports::{ApiError, PullSource};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -24,11 +25,24 @@ pub struct Pull {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Whether GitHub would merge it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Nothing is in the way.
+    Clean,
+    /// GitHub is still working it out.
+    Checking,
+    Conflict,
+    /// Anything else, such as a rule of the repository.
+    Blocked,
+}
+
 /// What GitHub says about one pull request now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullState {
-    /// GitHub sees nothing in the way of merging it.
-    pub clean: bool,
+    /// Neither closed nor merged.
+    pub open: bool,
+    pub standing: Standing,
     pub head_sha: String,
     pub base: String,
 }
@@ -64,6 +78,8 @@ pub struct PullRow {
     pub review: ReviewState,
     /// It could be merged at the last look.
     pub ready: bool,
+    /// It gets merged once its checks pass.
+    pub waiting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -100,7 +116,7 @@ fn reason(error: ApiError) -> String {
         ApiError::RateLimited { .. } => "GitHub's request limit is used up for now.".into(),
         ApiError::NotFound | ApiError::Gone => "GitHub could not find it.".into(),
         ApiError::Offline => "GitHub could not be reached.".into(),
-        ApiError::Other(message) => message,
+        other => explain(other),
     }
 }
 
@@ -108,7 +124,7 @@ async fn rows_of(source: &dyn PullSource, repo: &str) -> Result<Vec<PullRow>, Ap
     let mut rows = Vec::new();
     for pull in source.open_pulls(repo).await? {
         let review = review_of(&source.reviews(repo, pull.number).await?);
-        rows.push(PullRow { review, ready: false, pull });
+        rows.push(PullRow { review, ready: false, waiting: false, pull });
     }
     Ok(rows)
 }

@@ -70,15 +70,15 @@ impl GitHubClient {
     /// A list that GitHub splits into pages, read to the end.
     async fn every_page<T: DeserializeOwned>(&self, first: String) -> Result<Vec<T>, ApiError> {
         let mut items = Vec::new();
-        for body in self.page_bodies(first).await? {
+        for Page { body, .. } in self.pages(first).await? {
             items.extend(parse::<Vec<T>>(&body)?);
         }
         Ok(items)
     }
 
-    async fn page_bodies(&self, first: String) -> Result<Vec<String>, ApiError> {
+    async fn pages(&self, first: String) -> Result<Vec<Page>, ApiError> {
         let mut url = Some(first);
-        let mut bodies = Vec::new();
+        let mut pages = Vec::new();
         for _ in 0..MAX_PAGES {
             let Some(current) = url else { break };
             // Only follow links back to the same API, so the token cannot be sent elsewhere.
@@ -86,10 +86,10 @@ impl GitHubClient {
                 break;
             }
             let page = self.get(&current).await?;
-            bodies.push(page.body);
-            url = page.next;
+            url = page.next.clone();
+            pages.push(page);
         }
-        Ok(bodies)
+        Ok(pages)
     }
 
     async fn get(&self, url: &str) -> Result<Page, ApiError> {
@@ -136,15 +136,15 @@ impl GitHubClient {
     }
 
     async fn post(&self, path: String, body: Option<serde_json::Value>) -> Result<(), ApiError> {
-        accepted(self.change(Method::POST, &path, body)?.send().await.map_err(network_error)?).await
+        accepted(self.change(Method::POST, &path, body)?.send().await.map_err(network_error)?).await.map(|_| ())
     }
 }
 
 /// Whether GitHub did what was asked, or else its reason.
-async fn accepted(response: Response) -> Result<(), ApiError> {
+async fn accepted(response: Response) -> Result<Response, ApiError> {
     let status = response.status();
     if ![StatusCode::FORBIDDEN, StatusCode::METHOD_NOT_ALLOWED, StatusCode::CONFLICT, StatusCode::UNPROCESSABLE_ENTITY].contains(&status) {
-        return check(response).map(|_| ());
+        return check(response);
     }
     // A 403 can mean a missing permission or, say, a run that is already going again; a 405 or 409
     // says what a merge or a cancel met, and a 422 what is wrong with the request.
@@ -239,7 +239,7 @@ impl RunnerSource for GitHubClient {
     async fn runners(&self, repo: &str) -> Result<Vec<Runner>, ApiError> {
         let url = format!("{}/repos/{repo}/actions/runners?per_page=100", self.base_url);
         let mut runners = Vec::new();
-        for body in self.page_bodies(url).await? {
+        for Page { body, .. } in self.pages(url).await? {
             runners.extend(parse::<dto::Runners>(&body)?.runners.into_iter().map(Runner::from));
         }
         Ok(runners)
@@ -266,17 +266,19 @@ impl HistorySource for GitHubClient {
 
 #[async_trait]
 impl JobTimes for GitHubClient {
-    async fn job_times(&self, repo: &str, run_id: u64) -> Result<Vec<JobTime>, ApiError> {
+    async fn job_times(&self, repo: &str, run_id: u64) -> Result<Fetched<Vec<JobTime>>, ApiError> {
         let url = format!("{}/repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100", self.base_url);
-        let bodies = self.page_bodies(url.clone()).await?;
+        let pages = self.pages(url.clone()).await?;
         // Asked for once, so not worth keeping.
         self.cache.lock().unwrap().remove(&url);
         let mut seen = HashSet::new();
         let mut times = Vec::new();
-        for body in bodies {
-            times.extend(parse::<dto::Jobs>(&body)?.jobs.iter().filter(|job| seen.insert(job.mark())).filter_map(dto::JobDto::time));
+        let (mut remaining, mut reset) = (u32::MAX, DateTime::UNIX_EPOCH);
+        for page in pages {
+            (remaining, reset) = (page.remaining, page.reset);
+            times.extend(parse::<dto::Jobs>(&page.body)?.jobs.iter().filter(|job| seen.insert(job.mark())).filter_map(dto::JobDto::time));
         }
-        Ok(times)
+        Ok(Fetched { data: times, remaining, reset })
     }
 }
 
@@ -296,7 +298,7 @@ impl RunSource for GitHubClient {
     async fn jobs(&self, repo: &str, run_id: u64) -> Result<Vec<Job>, ApiError> {
         let url = format!("{}/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100", self.base_url);
         let mut jobs = Vec::new();
-        for body in self.page_bodies(url).await? {
+        for Page { body, .. } in self.pages(url).await? {
             jobs.extend(parse::<dto::Jobs>(&body)?.jobs.into_iter().map(Job::from));
         }
         Ok(jobs)
@@ -348,17 +350,18 @@ impl Merger for GitHubClient {
         Ok(merge::way(rules.allow_squash_merge, rules.allow_merge_commit, rules.allow_rebase_merge))
     }
 
-    async fn merge(&self, target: &Target, way: Way) -> Result<(), ApiError> {
-        let perhaps = || ApiError::Other("It may have been merged. Look on GitHub before you try again.".into());
+    async fn merge(&self, target: &Target, way: Way) -> Result<Option<String>, ApiError> {
         let path = format!("/repos/{}/pulls/{}/merge", target.repo, target.number);
         let body = serde_json::json!({ "sha": target.sha, "merge_method": way });
         let sent = self.change(Method::PUT, &path, Some(body))?.send().await;
         // Only without a connection is it certain that nothing was merged.
-        let response = sent.map_err(|error| if error.is_connect() { ApiError::Offline } else { perhaps() })?;
+        let response = sent.map_err(|error| if error.is_connect() { ApiError::Offline } else { ApiError::Unclear })?;
         if response.status().is_server_error() {
-            return Err(perhaps());
+            return Err(ApiError::Unclear);
         }
-        accepted(response).await
+        let merged = accepted(response).await?;
+        // It was merged, whatever the rest of the answer says.
+        Ok(merged.json::<dto::Merged>().await.ok().and_then(|m| m.sha))
     }
 }
 
@@ -395,7 +398,7 @@ impl WorkflowStarter for GitHubClient {
     async fn workflows(&self, repo: &str) -> Result<Vec<Workflow>, ApiError> {
         let first = format!("{}/repos/{repo}/actions/workflows?per_page=100", self.base_url);
         let mut all = Vec::new();
-        for body in self.page_bodies(first).await? {
+        for Page { body, .. } in self.pages(first).await? {
             all.extend(parse::<dto::Workflows>(&body)?.workflows);
         }
         Ok(all.into_iter().filter(dto::WorkflowDto::has_a_file).map(Workflow::from).collect())
@@ -426,7 +429,7 @@ impl WorkflowStarter for GitHubClient {
     async fn environments(&self, repo: &str) -> Result<Vec<String>, ApiError> {
         let first = format!("{}/repos/{repo}/environments?per_page=100", self.base_url);
         let mut names = Vec::new();
-        for body in self.page_bodies(first).await? {
+        for Page { body, .. } in self.pages(first).await? {
             names.extend(parse::<dto::Environments>(&body)?.environments.into_iter().map(|e| e.name));
         }
         Ok(names)

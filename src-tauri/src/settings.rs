@@ -85,8 +85,8 @@ impl SettingsStore for JsonSettings {
         self.change(change, false)
     }
 
-    fn remember(&self, change: &mut dyn FnMut(&mut Settings)) {
-        let _ = self.change(change, true);
+    fn remember(&self, change: &mut dyn FnMut(&mut Settings)) -> bool {
+        self.change(change, true).is_ok()
     }
 }
 
@@ -175,7 +175,7 @@ mod tests {
         let (dir, store) = store();
         store.update(&mut |s| s.watched = vec!["me/app".into()]).unwrap();
         let block = blocked(&dir);
-        store.remember(&mut |s| s.next_account = 7);
+        assert!(!store.remember(&mut |s| s.next_account = 7));
         store.remember(&mut |s| s.signed_out = true);
         assert_eq!((store.load().next_account, store.load().signed_out), (7, true));
         // Written with the next change that can be.

@@ -2,7 +2,7 @@
 use crate::domain::costs::{JobTime, System};
 use crate::domain::accounts::RepoAccess;
 use crate::domain::model::{Conclusion, Job, Run, RunStatus};
-use crate::domain::pulls::{Pull, PullState, Review, Verdict};
+use crate::domain::pulls::{Pull, PullState, Review, Standing, Verdict};
 use crate::domain::runners::Runner;
 use crate::domain::usage::UsageItem;
 use crate::ports::Workflow;
@@ -101,9 +101,16 @@ impl RunDto {
     }
 }
 
+/// What a merge made.
+#[derive(Deserialize)]
+pub struct Merged {
+    pub sha: Option<String>,
+}
+
 /// What only the answer about a single pull request has.
 #[derive(Deserialize)]
 pub struct Mergeable {
+    state: String,
     mergeable_state: Option<String>,
     head: Head,
     base: Base,
@@ -111,8 +118,13 @@ pub struct Mergeable {
 
 impl From<Mergeable> for PullState {
     fn from(dto: Mergeable) -> Self {
-        // "unknown" while GitHub is still working it out.
-        PullState { clean: dto.mergeable_state.as_deref() == Some("clean"), head_sha: dto.head.sha, base: dto.base.name }
+        let standing = match dto.mergeable_state.as_deref() {
+            Some("clean") => Standing::Clean,
+            Some("unknown") | None => Standing::Checking,
+            Some("dirty") => Standing::Conflict,
+            Some(_) => Standing::Blocked,
+        };
+        PullState { open: dto.state == "open", standing, head_sha: dto.head.sha, base: dto.base.name }
     }
 }
 

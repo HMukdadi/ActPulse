@@ -37,7 +37,7 @@ const trends: Trends = {
 };
 
 const costs = (more: Partial<Costs> = {}): Costs => ({
-  offline: false, old: [], partial: [], failed: [], uncounted: 0, again: { runs: 0, minutes: 0, cents: null },
+  offline: false, old: [], partial: [], failed: [], uncounted: 0, unpriced: null, again: { runs: 0, minutes: 0, cents: null },
   rows: [
     { repo: "me/app", workflow: "CI", runs: 130, minutes: 1113, cents: 668 },
     { repo: "me/app", workflow: "Deploy", runs: 1, minutes: 1, cents: 1 },
@@ -238,6 +238,19 @@ test("minutes_only_without_billing", async () => {
   expect(costSection().querySelector(".item")!.textContent).toBe("CIapp · 2 runs · 9 minutes");
   expect(costSection().textContent).toContain("Same code tested again: 4 minutes in 1 run.");
   expect(costSection().textContent).not.toContain("$");
+});
+
+test("says_why_there_are_no_dollars", async () => {
+  await open((fake) => fake.api.listCosts.mockResolvedValue(costs({ unpriced: "No connection to GitHub." })));
+  expect(costSection().textContent).toContain("No prices: No connection to GitHub.");
+});
+
+test("less_than_a_cent_is_not_nothing", async () => {
+  await open((fake) => fake.api.listCosts.mockResolvedValue(costs({
+    rows: [{ repo: "me/app", workflow: "CI", runs: 1, minutes: 1, cents: 0 }], again: { runs: 1, minutes: 1, cents: 0 },
+  })));
+  expect(costSection().querySelector("strong")!.textContent).toBe("under $0.01");
+  expect(costSection().textContent).toContain("Same code tested again: 1 minute in 1 run, under $0.01.");
 });
 
 test("says_what_testing_again_costs", async () => {

@@ -715,7 +715,7 @@ struct Unsaved(Memory);
 impl SettingsStore for Unsaved {
     fn load(&self) -> Settings { self.0.load() }
     fn update(&self, _: &mut dyn FnMut(&mut Settings)) -> anyhow::Result<()> { anyhow::bail!("disk full") }
-    fn remember(&self, change: &mut dyn FnMut(&mut Settings)) { let _ = self.0.update(change); }
+    fn remember(&self, change: &mut dyn FnMut(&mut Settings)) -> bool { let _ = self.0.update(change); false }
 }
 
 #[tokio::test]
