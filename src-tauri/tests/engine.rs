@@ -19,7 +19,7 @@ fn run(repo: &str, id: u64, conclusion: Conclusion, mins_ago: i64) -> Run {
     Run {
         id, attempt: 1, repo: repo.into(), workflow_id: 1, workflow: "CI".into(), branch: "main".into(),
         status: RunStatus::Completed, conclusion: Some(conclusion), commit_message: "fix login".into(),
-        head_sha: String::new(), event: String::new(), actor: "me".into(), url: String::new(), created_at: at, started_at: at, updated_at: at,
+        head_sha: String::new(), tree: String::new(), event: String::new(), actor: "me".into(), url: String::new(), created_at: at, started_at: at, updated_at: at,
     }
 }
 
@@ -905,4 +905,29 @@ async fn a_refusal_told_by_a_bell_is_not_told_again() {
     refuse(&w, "me/a", 2, 1);
     w.sync().await;
     assert_eq!(titles(&w), ["CI did not start on me/a"]);
+}
+
+#[tokio::test]
+async fn a_restart_marks_every_refusal_again() {
+    let w = world(&["me/a"]);
+    refuse(&w, "me/a", 1, 9);
+    refuse(&w, "me/a", 2, 5);
+    let failed = |id, mins_ago| run("me/a", id, Conclusion::Failure, mins_ago);
+    w.github.answer("me/a", Ok(vec![failed(2, 5), failed(1, 9), failed(3, 20)]));
+    w.sync().await;
+    let again = Engine::new(w.github.clone(), w.github.clone(), w.clock.clone(), w.toasts.clone(), w.settings.clone());
+    let (snapshot, _) = again.sync().await;
+    let shown: Vec<_> = snapshot.runs.iter().map(|r| (r.run.id, r.refused.is_some(), r.failed_step.is_some())).collect();
+    assert_eq!(shown, [(2, true, false), (1, true, false), (3, false, false)]);
+}
+
+#[tokio::test]
+async fn at_most_thirty_failures_are_looked_up_at_a_time() {
+    let w = world(&["me/a"]);
+    w.github.answer("me/a", Ok((1..=40).map(|n| run("me/a", n, Conclusion::Failure, 100 - n as i64)).collect()));
+    let asked = || w.github.job_requests.lock().unwrap().len();
+    w.sync().await;
+    assert_eq!(asked(), 30);
+    w.sync().await;
+    assert_eq!(asked(), 40);
 }

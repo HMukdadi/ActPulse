@@ -1,4 +1,6 @@
 //! What the screens can ask for. The token goes in, never out.
+use crate::domain::costs::{self, Costs};
+use crate::domain::merge::{Target, Way};
 use crate::domain::model::{Run, RunKey};
 use crate::domain::pulls::{self, Pulls};
 use crate::domain::last::Last;
@@ -27,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use crate::domain::settings::Theme;
+use crate::merging::Merging;
 use crate::ready_watch::ReadyWatch;
 use crate::shell::window::apply_theme;
 use tauri::{AppHandle, Manager, State};
@@ -51,10 +54,13 @@ pub struct AppState {
     pub starter: Arc<dyn WorkflowStarter>,
     pub pulls: Arc<dyn PullSource>,
     pub ready: Arc<ReadyWatch>,
+    pub merging: Merging,
     pub usage: Arc<dyn UsageSource>,
     pub runners: Arc<dyn RunnerSource>,
     pub history: Arc<dyn HistorySource>,
     pub trends: tokio::sync::Mutex<trends::Kept>,
+    pub costs: costs::Sources,
+    pub known_costs: tokio::sync::Mutex<costs::Known>,
     pub last_minutes: tokio::sync::Mutex<Last<Minutes>>,
     pub last_runners: tokio::sync::Mutex<Last<Vec<Runner>>>,
     pub accounts: Arc<Accounts>,
@@ -379,6 +385,19 @@ pub async fn list_pulls(state: State<'_, AppState>) -> Result<Pulls, String> {
 }
 
 #[tauri::command]
+pub async fn merge_way(state: State<'_, AppState>, repo: String) -> Result<Way, String> {
+    state.merging.way(&repo).await
+}
+
+#[tauri::command]
+pub async fn merge_pull(state: State<'_, AppState>, target: Target, way: Way) -> Result<(), String> {
+    let merged = state.merging.merge(&target, way).await;
+    // Also when the answer was unclear.
+    state.hurry();
+    merged
+}
+
+#[tauri::command]
 pub async fn list_minutes(state: State<'_, AppState>) -> Result<MinutesReport, String> {
     let settings = state.settings.load();
     let now = Utc::now();
@@ -398,7 +417,19 @@ pub async fn list_trends(state: State<'_, AppState>) -> Result<Trends, String> {
     let settings = state.settings.load();
     // Held while reading, so two presses do not read everything twice.
     let mut kept = state.trends.lock().await;
-    Ok(trends::gather(state.history.as_ref(), &settings.watched, &settings.owners, Utc::now(), &mut kept).await)
+    let now = Utc::now();
+    Ok(trends::trends(trends::histories(state.history.as_ref(), &settings.watched, &settings.owners, now, &mut kept).await, now))
+}
+
+#[tauri::command]
+pub async fn list_costs(state: State<'_, AppState>) -> Result<Costs, String> {
+    let (settings, now) = (state.settings.load(), Utc::now());
+    let histories = {
+        let mut kept = state.trends.lock().await;
+        trends::histories(state.history.as_ref(), &settings.watched, &settings.owners, now, &mut kept).await
+    };
+    let mut known = state.known_costs.lock().await;
+    Ok(costs::gather(&state.costs, histories, (settings.accounts(), &settings.owners), now, &mut known).await)
 }
 
 #[tauri::command]

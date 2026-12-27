@@ -3,7 +3,7 @@ import { afterEach, vi } from "vitest";
 import { ApiContext } from "../api";
 import { Settings } from "../settings/Settings";
 import { fakeApi, preferences, snapshot } from "../test/fake";
-import type { MinutesReport, RunnerList, Trends } from "../types";
+import type { Costs, MinutesReport, RunnerList, Trends } from "../types";
 import { MainWindow } from "./MainWindow";
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
@@ -35,6 +35,15 @@ const trends: Trends = {
   partial: [{ repo: "me/app", from: "2026-12-10T00:00:00Z" }],
   failed: [],
 };
+
+const costs = (more: Partial<Costs> = {}): Costs => ({
+  offline: false, old: [], partial: [], failed: [], uncounted: 0, again: { runs: 0, minutes: 0, cents: null },
+  rows: [
+    { repo: "me/app", workflow: "CI", runs: 130, minutes: 1113, cents: 668 },
+    { repo: "me/app", workflow: "Deploy", runs: 1, minutes: 1, cents: 1 },
+  ],
+  ...more,
+});
 
 async function open(change: (fake: ReturnType<typeof fakeApi>) => void = () => {}) {
   const fake = fakeApi(snapshot([]), preferences());
@@ -210,4 +219,54 @@ test("no_forecast_says_nothing", async () => {
   await heading(null);
   expect(page()).toContain("$7.22 of $12");
   expect(page()).not.toContain("Heading");
+});
+
+const costSection = () => screen.getByRole("heading", { name: "Cost by workflow, this month" }).parentElement!;
+
+test("shows_what_each_workflow_costs", async () => {
+  await open((fake) => fake.api.listCosts.mockResolvedValue(costs()));
+  const items = [...costSection().querySelectorAll(".item")].map((i) => i.textContent);
+  expect(items).toEqual(["CIapp · 130 runs · 1,113 minutes$6.68", "Deployapp · 1 run · 1 minute$0.01"]);
+  expect(costSection().textContent).toContain("Worked out from job times. GitHub bills only per repository.");
+  expect(costSection().textContent).not.toContain("tested again");
+});
+
+test("minutes_only_without_billing", async () => {
+  await open((fake) => fake.api.listCosts.mockResolvedValue(costs({
+    rows: [{ repo: "me/app", workflow: "CI", runs: 2, minutes: 9, cents: null }], again: { runs: 1, minutes: 4, cents: null },
+  })));
+  expect(costSection().querySelector(".item")!.textContent).toBe("CIapp · 2 runs · 9 minutes");
+  expect(costSection().textContent).toContain("Same code tested again: 4 minutes in 1 run.");
+  expect(costSection().textContent).not.toContain("$");
+});
+
+test("says_what_testing_again_costs", async () => {
+  await open((fake) => fake.api.listCosts.mockResolvedValue(costs({ again: { runs: 50, minutes: 558, cents: 335 } })));
+  expect(costSection().textContent).toContain("Same code tested again: 558 minutes in 50 runs, about $3.35.");
+});
+
+test("names_the_uncounted_runs", async () => {
+  await open((fake) => fake.api.listCosts.mockResolvedValue(costs({ uncounted: 12, partial: [{ repo: "me/app", from: "2026-12-10T00:00:00Z" }] })));
+  expect(costSection().textContent).toContain("12 runs are not counted yet.");
+  expect(costSection().textContent).toContain("for app: it has more runs than can be read.");
+});
+
+test("no_costs_yet_says_so", async () => {
+  await open();
+  expect(costSection().textContent).toContain("Nothing used GitHub's machines this month.");
+});
+
+test("costs_stay_without_a_connection", async () => {
+  const from = new Date(Date.now() - 3600_000).toISOString();
+  await open((fake) => fake.api.listCosts.mockResolvedValue(costs({ offline: true, old: [{ repo: "me/app", from, reason: "No connection to GitHub." }] })));
+  expect(costSection().textContent).toMatch(/app\. From .*: No connection to GitHub\./);
+  expect(costSection().textContent).toContain("$6.68");
+});
+
+test("a_new_month_asks_for_costs_again", async () => {
+  vi.useFakeTimers({ now: new Date("2026-12-31T23:59:30Z"), toFake: ["Date", "setInterval", "clearInterval"] });
+  const fake = await open();
+  expect(fake.api.listCosts).toHaveBeenCalledTimes(1);
+  await act(async () => { vi.advanceTimersByTime(60_000); });
+  expect(fake.api.listCosts).toHaveBeenCalledTimes(2);
 });

@@ -1,6 +1,6 @@
 [package]
 name = "actions-monitor"
-version = "0.9.0"
+version = "0.10.0"
 description = "Watch and control GitHub Actions"
 edition = "2024"
 license = "AGPL-3.0-only"
@@ -31,7 +31,7 @@ reqwest = "0.13.5"
 async-trait = "0.1.92"
 anyhow = "1.0.105"
 keyring = "4"
-tokio = { version = "1.55.0", features = ["macros", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "rt", "sync", "time"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-clipboard-manager = "2"
@@ -49,5 +49,5 @@ strip = true
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread"] }
 wiremock = "0.6.5"

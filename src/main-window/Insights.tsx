@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { useApi } from "../api";
 import { ago, clock, repoLabel } from "../format";
-import type { Figures, MinutesReport, Old, RunnerList, Trends } from "../types";
+import type { Costs, Figures, MinutesReport, Old, RunnerList, Trends } from "../types";
 import { useShownData } from "./useShownData";
 
 const RUNNERS_EVERY = 5 * 60_000;
@@ -20,7 +20,7 @@ interface Props {
   asked: number;
 }
 
-/** Minutes, runners and trends. Each is read on its own, so one failing leaves the others. */
+/** Minutes, costs, runners and trends. Each is read on its own, so one failing leaves the others. */
 export function Insights({ active, watched, now, asked }: Props) {
   const api = useApi();
   const repos = watched.join("\n");
@@ -36,6 +36,8 @@ export function Insights({ active, watched, now, asked }: Props) {
       <Section title="Usage this month" what="the usage" {...minutes}>
         {(report) => <MinutesCards report={report} now={now} />}
       </Section>
+      {/* A new month starts empty: last month's costs are not this month's. */}
+      <CostSection key={month} active={active} asked={repos && `${asked}\n${repos}`} label={label} now={now} />
       <Section title="Runners" what="the runners" {...runners}>
         {(list) => <RunnerCards list={list} label={label} now={now} />}
       </Section>
@@ -75,7 +77,7 @@ function MinutesCards({ report, now }: { report: MinutesReport; now: number }) {
               <b>{name}</b>
               {problem && <span>{from ? `From ${clock(from, now)}: ${problem}` : problem}</span>}
               {forecastCents !== null && <span>Heading for about {dollars(forecastCents)} of ${count(report.included)} this month</span>}
-              {minutes && <span>{count(minutes.total)} {minutes.total === 1 ? "minute" : "minutes"}</span>}
+              {minutes && <span>{counted(minutes.total, "minute")}</span>}
               {minutes && minutes.byRepo.length > 0 && <span>{minutes.byRepo.map((s) => `${s.name} ${count(s.minutes)}`).join(" · ")}</span>}
               {minutes && minutes.byRunner.length > 0 && <span>{minutes.byRunner.map((s) => `${s.name} ${count(s.minutes)}`).join(" · ")}</span>}
               {minutes && minutes.billed > 0 && <span>${minutes.billed.toFixed(2)} billed</span>}
@@ -87,6 +89,49 @@ function MinutesCards({ report, now }: { report: MinutesReport; now: number }) {
       <p className="hint">{report.accounts.some((a) => a.from) ? "" : `Read ${ago(report.readAt, now)}. `}Public repositories may be counted although they are free.</p>
     </>
   );
+}
+
+const counted = (value: number, one: string) => `${count(value)} ${one}${value === 1 ? "" : "s"}`;
+
+function CostSection({ active, asked, label, now }: { active: boolean; asked: string; label: (repo: string) => string; now: number }) {
+  const costs = useShownData(useApi().listCosts, active, asked, paced(TRENDS_EVERY));
+  return (
+    <Section title="Cost by workflow, this month" what="the costs" {...costs}>
+      {(found) => <CostCards costs={found} label={label} now={now} />}
+    </Section>
+  );
+}
+
+function CostCards({ costs: { rows, again, uncounted, partial, old, failed }, label, now }: { costs: Costs; label: (repo: string) => string; now: number }) {
+  return (
+    <>
+      <OldNotes old={old} label={label} now={now} />
+      {failed.map(({ repo, reason }) => <p className="banner" role="alert" key={repo}>{repo}: {reason}</p>)}
+      <PartialNotes partial={partial} label={label} />
+      {uncounted > 0 && <p className="hint">{counted(uncounted, "run")} {uncounted === 1 ? "is" : "are"} not counted yet.</p>}
+      {rows.length > 0 && (
+        <div className="card">
+          {rows.map(({ repo, workflow, runs, minutes, cents }) => (
+            <div className="item" key={`${repo} ${workflow}`}>
+              <span className="what"><b>{workflow}</b><span>{label(repo)} · {counted(runs, "run")} · {counted(minutes, "minute")}</span></span>
+              {cents !== null && <strong>{dollars(cents)}</strong>}
+            </div>
+          ))}
+        </div>
+      )}
+      {again.runs > 0 && (
+        <p className="hint">Same code tested again: {counted(again.minutes, "minute")} in {counted(again.runs, "run")}{again.cents !== null && `, about ${dollars(again.cents)}`}.</p>
+      )}
+      {rows.length > 0 && <p className="hint">Worked out from job times. GitHub bills only per repository.</p>}
+      {rows.length === 0 && failed.length === 0 && uncounted === 0 && <p className="hint">Nothing used GitHub's machines this month.</p>}
+    </>
+  );
+}
+
+function PartialNotes({ partial, label }: { partial: { repo: string; from: string }[]; label: (repo: string) => string }) {
+  return partial.map(({ repo, from }) => (
+    <p className="hint" key={repo}>Only since {new Date(from).toLocaleDateString()} for {label(repo)}: it has more runs than can be read.</p>
+  ));
 }
 
 /** One line for each reason, with the oldest time: a lost connection concerns every repository. */
@@ -132,16 +177,14 @@ function TrendCards({ trends, label, now }: { trends: Trends; label: (repo: stri
     <>
       <OldNotes old={trends.old} label={label} now={now} />
       {trends.failed.map(({ repo, reason }) => <p className="banner" role="alert" key={repo}>{repo}: {reason}</p>)}
-      {trends.partial.map(({ repo, from }) => (
-        <p className="hint" key={repo}>Only since {new Date(from).toLocaleDateString()} for {label(repo)}: it has more runs than can be read.</p>
-      ))}
+      <PartialNotes partial={trends.partial} label={label} />
       {trends.rows.length > 0 && (
         <div className="card">
           {trends.rows.map((row) => (
             <div className="item" key={`${row.repo} ${row.workflow}`}>
               <span className="what">
                 <b>{row.workflow}</b>
-                <span>{label(row.repo)} · {row.all.runs} {row.all.runs === 1 ? "run" : "runs"} · {summary(row.all)}</span>
+                <span>{label(row.repo)} · {counted(row.all.runs, "run")} · {summary(row.all)}</span>
                 <span>
                   {row.recent.runs === 0 ? "No runs in the last 7 days" : `Last 7 days: ${summary(row.recent)}`}
                   {" · "}

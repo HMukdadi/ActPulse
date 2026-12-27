@@ -1,11 +1,13 @@
 //! Sends each repository's requests through the account that reads it.
 use crate::domain::accounts::Account;
+use crate::domain::costs::JobTime;
+use crate::domain::merge::{Target, Way};
 use crate::domain::model::{Job, Run};
-use crate::domain::pulls::{Pull, Review};
+use crate::domain::pulls::{Pull, PullState, Review};
 use crate::domain::runners::Runner;
 use crate::domain::trends::History;
 use crate::domain::usage::UsageItem;
-use crate::ports::{ApiError, Branches, Fetched, PullSource, HistorySource, RunnerSource, UsageSource, RunControl, RunSource, SettingsStore, Workflow, WorkflowStarter};
+use crate::ports::{ApiError, Branches, Fetched, Merger, PullSource, HistorySource, JobTimes, RunnerSource, UsageSource, RunControl, RunSource, SettingsStore, Workflow, WorkflowStarter};
 use async_trait::async_trait;
 use chrono::NaiveDate;
 use std::collections::HashMap;
@@ -14,8 +16,8 @@ use std::sync::{Arc, Mutex};
 pub const NO_ACCOUNT: &str = "No account can see this repository.";
 
 /// Everything one token can do.
-pub trait GitHubApi: RunSource + RunControl + WorkflowStarter + PullSource + UsageSource + RunnerSource + HistorySource {}
-impl<T: RunSource + RunControl + WorkflowStarter + PullSource + UsageSource + RunnerSource + HistorySource> GitHubApi for T {}
+pub trait GitHubApi: RunSource + RunControl + WorkflowStarter + PullSource + Merger + UsageSource + RunnerSource + HistorySource + JobTimes {}
+impl<T: RunSource + RunControl + WorkflowStarter + PullSource + Merger + UsageSource + RunnerSource + HistorySource + JobTimes> GitHubApi for T {}
 
 type Make = Box<dyn Fn(&Account) -> Arc<dyn GitHubApi> + Send + Sync>;
 
@@ -77,6 +79,13 @@ impl HistorySource for Router {
 }
 
 #[async_trait]
+impl JobTimes for Router {
+    async fn job_times(&self, repo: &str, run_id: u64) -> Result<Vec<JobTime>, ApiError> {
+        self.of(repo)?.job_times(repo, run_id).await
+    }
+}
+
+#[async_trait]
 impl RunSource for Router {
     async fn runs(&self, repo: &str) -> Result<Fetched<Vec<Run>>, ApiError> {
         self.of(repo)?.runs(repo).await
@@ -116,11 +125,21 @@ impl PullSource for Router {
     async fn reviews(&self, repo: &str, number: u64) -> Result<Vec<Review>, ApiError> {
         self.of(repo)?.reviews(repo, number).await
     }
-    async fn is_clean(&self, repo: &str, number: u64) -> Result<bool, ApiError> {
-        self.of(repo)?.is_clean(repo, number).await
+    async fn state(&self, repo: &str, number: u64) -> Result<PullState, ApiError> {
+        self.of(repo)?.state(repo, number).await
     }
     async fn runs_of(&self, repo: &str, sha: &str) -> Result<Vec<Run>, ApiError> {
         self.of(repo)?.runs_of(repo, sha).await
+    }
+}
+
+#[async_trait]
+impl Merger for Router {
+    async fn way(&self, repo: &str) -> Result<Way, ApiError> {
+        self.of(repo)?.way(repo).await
+    }
+    async fn merge(&self, target: &Target, way: Way) -> Result<(), ApiError> {
+        self.of(&target.repo)?.merge(target, way).await
     }
 }
 
@@ -185,8 +204,14 @@ mod tests {
     impl PullSource for Fake {
         async fn open_pulls(&self, repo: &str) -> Result<Vec<Pull>, ApiError> { self.note("pulls", repo); Ok(vec![]) }
         async fn reviews(&self, _: &str, _: u64) -> Result<Vec<Review>, ApiError> { Ok(vec![]) }
-        async fn is_clean(&self, _: &str, _: u64) -> Result<bool, ApiError> { Ok(false) }
+        async fn state(&self, _: &str, _: u64) -> Result<PullState, ApiError> { Err(ApiError::NotFound) }
         async fn runs_of(&self, _: &str, _: &str) -> Result<Vec<Run>, ApiError> { Ok(vec![]) }
+    }
+
+    #[async_trait]
+    impl Merger for Fake {
+        async fn way(&self, _: &str) -> Result<Way, ApiError> { Ok(Way::Squash) }
+        async fn merge(&self, target: &Target, _: Way) -> Result<(), ApiError> { self.note("merge", &target.repo); Ok(()) }
     }
 
     #[async_trait]
@@ -202,6 +227,11 @@ mod tests {
     #[async_trait]
     impl HistorySource for Fake {
         async fn history(&self, _: &str, _: NaiveDate) -> Result<History, ApiError> { Ok(History { runs: vec![], capped: false }) }
+    }
+
+    #[async_trait]
+    impl JobTimes for Fake {
+        async fn job_times(&self, _: &str, _: u64) -> Result<Vec<JobTime>, ApiError> { Ok(vec![]) }
     }
 
     #[async_trait]
@@ -245,9 +275,11 @@ mod tests {
         let _ = w.router.runs("me/a").await;
         w.router.rerun_failed("work/b", 1).await.unwrap();
         w.router.dispatch("work/b", 1, "main", &[]).await.unwrap();
+        let target = Target { repo: "work/b".into(), number: 1, sha: "abc".into(), base: "main".into() };
+        w.router.merge(&target, Way::Squash).await.unwrap();
         let second = Account { id: "a2".into(), login: "a2".into(), source: Source::Token };
         w.router.usage(&second, 2026, 12).await.unwrap();
-        assert_eq!(*w.asked.lock().unwrap(), ["a1 runs me/a", "a2 rerun work/b", "a2 dispatch work/b", "a2 usage a2"]);
+        assert_eq!(*w.asked.lock().unwrap(), ["a1 runs me/a", "a2 rerun work/b", "a2 dispatch work/b", "a2 merge work/b", "a2 usage a2"]);
     }
 
     #[tokio::test]

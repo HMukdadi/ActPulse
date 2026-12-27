@@ -1,17 +1,19 @@
 use super::dto;
+use crate::domain::costs::JobTime;
+use crate::domain::merge::{self, Target, Way};
 use crate::domain::model::{Job, Run};
-use crate::domain::pulls::{Pull, Review};
+use crate::domain::pulls::{Pull, PullState, Review, LISTED};
 use crate::domain::accounts::{Account, RepoAccess};
 use crate::domain::runners::Runner;
 use crate::domain::trends::History;
 use crate::domain::usage::UsageItem;
-use crate::ports::{AccountApi, ApiError, Branches, Fetched, PullSource, HistorySource, RunnerSource, UsageSource, RunControl, RunSource, TokenStore, Workflow, WorkflowStarter};
+use crate::ports::{AccountApi, ApiError, Branches, Fetched, Merger, PullSource, HistorySource, JobTimes, RunnerSource, UsageSource, RunControl, RunSource, TokenStore, Workflow, WorkflowStarter};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use reqwest::header::{HeaderMap, ETAG, IF_NONE_MATCH, LINK};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 const MAX_PAGES: usize = 10;
@@ -23,6 +25,13 @@ struct Cached {
     etag: String,
     body: String,
     next: Option<String>,
+    /// When it was last asked for.
+    used: DateTime<Utc>,
+}
+
+/// Drops the answers not asked for in a day, such as those about commits long gone.
+fn forget_old(cache: &mut HashMap<String, Cached>, now: DateTime<Utc>) {
+    cache.retain(|_, c| now - c.used < Duration::days(1));
 }
 
 struct Page {
@@ -99,6 +108,7 @@ impl GitHubClient {
 
         if response.status() == StatusCode::NOT_MODIFIED {
             let c = cached.ok_or_else(|| ApiError::Other("unexpected 304".into()))?;
+            self.keep(url, Cached { used: Utc::now(), ..c.clone() });
             return Ok(Page { body: c.body, next: c.next, remaining, reset });
         }
         let response = check(response)?;
@@ -106,36 +116,48 @@ impl GitHubClient {
         let next = header(response.headers(), LINK.as_str()).and_then(|l| next_link(&l));
         let body = response.text().await.map_err(network_error)?;
         if let Some(etag) = etag {
-            let entry = Cached { etag, body: body.clone(), next: next.clone() };
-            self.cache.lock().unwrap().insert(url.to_string(), entry);
+            self.keep(url, Cached { etag, body: body.clone(), next: next.clone(), used: Utc::now() });
         }
         Ok(Page { body, next, remaining, reset })
     }
 
-    async fn post(&self, path: String, body: Option<serde_json::Value>) -> Result<(), ApiError> {
-        let url = format!("{}{path}", self.base_url);
-        let mut request = self.request(Method::POST, &url, JSON)?;
-        if let Some(body) = body {
-            request = request.header("content-type", "application/json").body(body.to_string());
-        }
-        let response = request.send().await.map_err(network_error)?;
-        let status = response.status();
-        if ![StatusCode::FORBIDDEN, StatusCode::CONFLICT, StatusCode::UNPROCESSABLE_ENTITY].contains(&status) {
-            return check(response).map(|_| ());
-        }
-        // A 403 can mean a missing permission or, say, a run that is already going again;
-        // a 409 says why a run cannot be cancelled and a 422 what is wrong with the request.
-        let headers = response.headers().clone();
-        let body = response.text().await.unwrap_or_default();
-        let message = serde_json::from_str::<dto::Failure>(&body).map(|f| f.message).unwrap_or_default();
-        let refusal = if status == StatusCode::FORBIDDEN { forbidden(&headers) } else { ApiError::Other(format!("GitHub answered {}", status.as_u16())) };
-        Err(match refusal {
-            ApiError::Forbidden | ApiError::Other(_) if !message.is_empty() && !message.contains("not accessible") => {
-                ApiError::Other(format!("GitHub refused: {message}"))
-            }
-            other => other,
+    fn keep(&self, url: &str, answer: Cached) {
+        let mut cache = self.cache.lock().unwrap();
+        forget_old(&mut cache, answer.used);
+        cache.insert(url.to_string(), answer);
+    }
+
+    fn change(&self, method: Method, path: &str, body: Option<serde_json::Value>) -> Result<RequestBuilder, ApiError> {
+        let request = self.request(method, &format!("{}{path}", self.base_url), JSON)?;
+        Ok(match body {
+            Some(body) => request.header("content-type", "application/json").body(body.to_string()),
+            None => request,
         })
     }
+
+    async fn post(&self, path: String, body: Option<serde_json::Value>) -> Result<(), ApiError> {
+        accepted(self.change(Method::POST, &path, body)?.send().await.map_err(network_error)?).await
+    }
+}
+
+/// Whether GitHub did what was asked, or else its reason.
+async fn accepted(response: Response) -> Result<(), ApiError> {
+    let status = response.status();
+    if ![StatusCode::FORBIDDEN, StatusCode::METHOD_NOT_ALLOWED, StatusCode::CONFLICT, StatusCode::UNPROCESSABLE_ENTITY].contains(&status) {
+        return check(response).map(|_| ());
+    }
+    // A 403 can mean a missing permission or, say, a run that is already going again; a 405 or 409
+    // says what a merge or a cancel met, and a 422 what is wrong with the request.
+    let headers = response.headers().clone();
+    let body = response.text().await.unwrap_or_default();
+    let message = serde_json::from_str::<dto::Failure>(&body).map(|f| f.message).unwrap_or_default();
+    let refusal = if status == StatusCode::FORBIDDEN { forbidden(&headers) } else { ApiError::Other(format!("GitHub answered {}", status.as_u16())) };
+    Err(match refusal {
+        ApiError::Forbidden | ApiError::Other(_) if !message.is_empty() && !message.contains("not accessible") => {
+            ApiError::Other(format!("GitHub refused: {message}"))
+        }
+        other => other,
+    })
 }
 
 fn header(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -243,6 +265,22 @@ impl HistorySource for GitHubClient {
 }
 
 #[async_trait]
+impl JobTimes for GitHubClient {
+    async fn job_times(&self, repo: &str, run_id: u64) -> Result<Vec<JobTime>, ApiError> {
+        let url = format!("{}/repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100", self.base_url);
+        let bodies = self.page_bodies(url.clone()).await?;
+        // Asked for once, so not worth keeping.
+        self.cache.lock().unwrap().remove(&url);
+        let mut seen = HashSet::new();
+        let mut times = Vec::new();
+        for body in bodies {
+            times.extend(parse::<dto::Jobs>(&body)?.jobs.iter().filter(|job| seen.insert(job.mark())).filter_map(dto::JobDto::time));
+        }
+        Ok(times)
+    }
+}
+
+#[async_trait]
 impl RunSource for GitHubClient {
     async fn runs(&self, repo: &str) -> Result<Fetched<Vec<Run>>, ApiError> {
         let page = self.get(&format!("{}/repos/{repo}/actions/runs?per_page=50", self.base_url)).await?;
@@ -281,7 +319,7 @@ impl RunSource for GitHubClient {
 #[async_trait]
 impl PullSource for GitHubClient {
     async fn open_pulls(&self, repo: &str) -> Result<Vec<Pull>, ApiError> {
-        let url = format!("{}/repos/{repo}/pulls?state=open&sort=updated&direction=desc&per_page=50", self.base_url);
+        let url = format!("{}/repos/{repo}/pulls?state=open&sort=updated&direction=desc&per_page={LISTED}", self.base_url);
         let page = self.get(&url).await?;
         Ok(parse::<Vec<dto::PullDto>>(&page.body)?.into_iter().map(|p| p.into_pull(repo)).collect())
     }
@@ -291,14 +329,36 @@ impl PullSource for GitHubClient {
         Ok(self.every_page::<dto::ReviewDto>(first).await?.into_iter().map(Review::from).collect())
     }
 
-    async fn is_clean(&self, repo: &str, number: u64) -> Result<bool, ApiError> {
+    async fn state(&self, repo: &str, number: u64) -> Result<PullState, ApiError> {
         let page = self.get(&format!("{}/repos/{repo}/pulls/{number}", self.base_url)).await?;
-        Ok(parse::<dto::Mergeable>(&page.body)?.is_clean())
+        Ok(parse::<dto::Mergeable>(&page.body)?.into())
     }
 
     async fn runs_of(&self, repo: &str, sha: &str) -> Result<Vec<Run>, ApiError> {
         let page = self.get(&format!("{}/repos/{repo}/actions/runs?head_sha={sha}&per_page=100", self.base_url)).await?;
         Ok(parse::<dto::Runs>(&page.body)?.workflow_runs.into_iter().map(|r| r.into_run(repo)).collect())
+    }
+}
+
+#[async_trait]
+impl Merger for GitHubClient {
+    async fn way(&self, repo: &str) -> Result<Way, ApiError> {
+        let about = self.get(&format!("{}/repos/{repo}", self.base_url)).await?;
+        let rules = parse::<dto::RepoDetails>(&about.body)?;
+        Ok(merge::way(rules.allow_squash_merge, rules.allow_merge_commit, rules.allow_rebase_merge))
+    }
+
+    async fn merge(&self, target: &Target, way: Way) -> Result<(), ApiError> {
+        let perhaps = || ApiError::Other("It may have been merged. Look on GitHub before you try again.".into());
+        let path = format!("/repos/{}/pulls/{}/merge", target.repo, target.number);
+        let body = serde_json::json!({ "sha": target.sha, "merge_method": way });
+        let sent = self.change(Method::PUT, &path, Some(body))?.send().await;
+        // Only without a connection is it certain that nothing was merged.
+        let response = sent.map_err(|error| if error.is_connect() { ApiError::Offline } else { perhaps() })?;
+        if response.status().is_server_error() {
+            return Err(perhaps());
+        }
+        accepted(response).await
     }
 }
 
@@ -376,5 +436,19 @@ impl WorkflowStarter for GitHubClient {
         let inputs: serde_json::Map<_, _> = inputs.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
         let body = serde_json::json!({ "ref": branch, "inputs": inputs });
         self.post(format!("/repos/{repo}/actions/workflows/{workflow_id}/dispatches"), Some(body)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_not_asked_for_in_a_day_are_dropped() {
+        let now = Utc::now();
+        let entry = |hours| Cached { etag: String::new(), body: String::new(), next: None, used: now - Duration::hours(hours) };
+        let mut cache = HashMap::from([("old".to_string(), entry(25)), ("new".to_string(), entry(23))]);
+        forget_old(&mut cache, now);
+        assert_eq!(cache.keys().collect::<Vec<_>>(), ["new"]);
     }
 }

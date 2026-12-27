@@ -3,7 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createContext, useContext } from "react";
-import type { Account, Branches, Listing, MinutesReport, Preferences, Pulls, RunnerList, Trends, Snapshot, Startable, View } from "./types";
+import type { Account, Branches, Costs, Listing, MergeTarget, MergeWay, MinutesReport, Preferences, Pulls, RunnerList, Trends, Snapshot, Startable, View } from "./types";
 
 type Unlisten = () => void;
 
@@ -24,9 +24,14 @@ export interface Api {
   ringWhenDone(repo: string, runId: number, on: boolean): Promise<void>;
   listRepos(): Promise<Listing>;
   listPulls(): Promise<Pulls>;
+  /** The way the repository merges. */
+  mergeWay(repo: string): Promise<MergeWay>;
+  /** Merges what was shown, after ActPulse has looked at it again. */
+  mergePull(target: MergeTarget, way: MergeWay): Promise<void>;
   listMinutes(): Promise<MinutesReport>;
   listRunners(): Promise<RunnerList>;
   listTrends(): Promise<Trends>;
+  listCosts(): Promise<Costs>;
   /** False while the window is hidden in the tray. */
   isShown(): Promise<boolean>;
   /** No notifications before `until`; null resumes them. */
@@ -68,9 +73,12 @@ export const tauriApi: Api = {
   ringWhenDone: (repo, runId, on) => invoke("ring_when_done", { repo, runId, on }),
   listRepos: () => invoke("list_repos"),
   listPulls: () => invoke("list_pulls"),
+  mergeWay: (repo) => invoke("merge_way", { repo }),
+  mergePull: (target, way) => invoke("merge_pull", { target, way }),
   listMinutes: () => invoke("list_minutes"),
   listRunners: () => invoke("list_runners"),
   listTrends: () => invoke("list_trends"),
+  listCosts: () => invoke("list_costs"),
   isShown: () => getCurrentWindow().isVisible(),
   pauseNotifications: (until) => invoke("pause_notifications", { until }),
   getSettings: () => invoke("get_settings"),

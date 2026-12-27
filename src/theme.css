@@ -105,6 +105,9 @@ svg { display: block; }
 .time { font-size: 12px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; min-width: 56px; }
 .act { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 .ask { font-size: 13px; }
+/* A question on a line of its own, under what it is about. */
+.confirm { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.confirm .ask { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
 .note { grid-column: 2 / -1; font-size: 12px; color: var(--muted); margin-top: 4px; }
 .note.err { color: var(--fail); }
 .note.ok, .copied { color: var(--pass); font-weight: 600; }

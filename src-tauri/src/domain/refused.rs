@@ -2,7 +2,7 @@
 use crate::domain::alerts::Mutes;
 use crate::domain::model::{Job, Run};
 use chrono::{DateTime, Utc};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Longest reason shown, in characters.
 const LONGEST: usize = 120;
@@ -52,9 +52,18 @@ fn owner(repo: &str) -> &str {
 }
 
 impl Refused {
-    /// What the cause concerns: billing stops every repository of an owner.
-    fn concerns(&self) -> String {
-        if self.why == Why::Billing { owner(&self.run.repo).into() } else { self.run.repo.clone() }
+    /// What the cause is noted under: billing stops every repository of an owner. A repository by
+    /// itself stands for a cause without a reason.
+    fn cause(&self, told: &Refusing) -> String {
+        let repo = &self.run.repo;
+        let said = format!("{repo} said");
+        match self.why {
+            Why::Billing => owner(repo).into(),
+            Why::Said(_) => said,
+            // Most likely the one told before.
+            Why::Unknown if told.contains_key(&said) => said,
+            Why::Unknown => repo.clone(),
+        }
     }
 }
 
@@ -65,15 +74,20 @@ pub fn refused_job(jobs: &[Job]) -> Option<u64> {
     failed.all(|j| !j.ran).then_some(first.id)
 }
 
-/// The causes told, by the owner (billing) or repository they concern, each with the start of the
+/// The causes told, by what they are noted under, each with the start of the
 /// last refused run of every workflow it stopped.
 pub type Refusing = HashMap<String, HashMap<u64, DateTime<Utc>>>;
 
-/// Adds a refusal the user knows of.
+/// Adds a refusal the user knows of. A cause noted before its reason could be read moves to where
+/// that reason belongs.
 pub fn note(told: &mut Refusing, refused: &Refused) {
-    let started = refused.run.started_at;
-    let last = told.entry(refused.concerns()).or_default().entry(refused.run.workflow_id).or_insert(started);
-    *last = started.max(*last);
+    let cause = refused.cause(told);
+    let earlier = if cause == refused.run.repo { None } else { told.remove(&refused.run.repo) };
+    let stopped = told.entry(cause).or_default();
+    for (workflow, started) in earlier.into_iter().flatten().chain([(refused.run.workflow_id, refused.run.started_at)]) {
+        let last = stopped.entry(workflow).or_insert(started);
+        *last = started.max(*last);
+    }
 }
 
 /// Those to tell now. One cause is told once, until a workflow it stopped passes: others may run
@@ -87,15 +101,16 @@ pub fn untold(refused: Vec<Refused>, told: &mut Refusing, runs: &[Run], mutes: &
         .into_iter()
         .filter(|r| !quiet && !mutes.repos.contains(&r.run.repo) && !mutes.workflows.contains(&r.run.workflow_id))
         .collect();
-    let before: HashSet<String> = told.keys().cloned().collect();
+    let before = told.clone();
     heard.iter().for_each(|r| note(told, r));
-    heard.into_iter().filter(|r| !before.contains(&r.concerns())).collect()
+    heard.into_iter().filter(|r| !before.contains_key(&r.run.repo) && !before.contains_key(&r.cause(&before))).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::model::{sample::*, Conclusion::*};
+    use std::collections::HashSet;
 
     const BILLING: &str = "The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings";
 
@@ -163,6 +178,39 @@ mod tests {
         assert_eq!(tell(vec![refused("me/a", 1, 9, Why::Unknown)]), [1]);
         assert_eq!(tell(vec![refused("me/b", 2, 8, Why::Said("No runner".into()))]), [2]);
         assert!(tell(vec![refused("me/a", 3, 5, Why::Unknown)]).is_empty());
+    }
+
+    #[test]
+    fn a_reason_found_later_is_not_told_again() {
+        let mut told = HashMap::new();
+        let mut tell = |refused| ids(untold(refused, &mut told, &[], &Mutes::default(), false));
+        assert_eq!(tell(vec![refused("me/a", 1, 9, Why::Unknown)]), [1]);
+        assert!(tell(vec![refused("me/a", 2, 8, Why::Billing)]).is_empty());
+        // From now on it concerns every repository of the owner.
+        assert!(tell(vec![refused("me/b", 3, 7, Why::Billing)]).is_empty());
+    }
+
+    #[test]
+    fn a_new_reason_is_told_although_another_was_told_before() {
+        let mut told = HashMap::new();
+        let mut tell = |refused| ids(untold(refused, &mut told, &[], &Mutes::default(), false));
+        let no_runner = || Why::Said("No runner".into());
+        assert_eq!(tell(vec![refused("me/a", 1, 9, no_runner())]), [1]);
+        // It may be the same cause, with a reason that could not be read this time.
+        assert!(tell(vec![refused("me/a", 2, 8, Why::Unknown)]).is_empty());
+        assert_eq!(tell(vec![refused("me/a", 3, 7, Why::Billing)]), [3]);
+        assert!(tell(vec![refused("me/a", 4, 6, no_runner())]).is_empty());
+        assert!(tell(vec![refused("me/b", 5, 5, Why::Billing)]).is_empty());
+    }
+
+    #[test]
+    fn a_pass_still_ends_a_cause_whose_reason_came_later() {
+        let mut told = HashMap::new();
+        let mut tell = |refused, runs: &[Run]| ids(untold(refused, &mut told, runs, &Mutes::default(), false));
+        let other = Refused { run: Run { workflow_id: 2, ..run(2, Failure, 8) }, why: Why::Billing };
+        tell(vec![refused("me/app", 1, 9, Why::Unknown)], &[]);
+        tell(vec![other], &[]);
+        assert_eq!(tell(vec![refused("me/app", 4, 1, Why::Billing)], &[run(3, Success, 5)]), [4]);
     }
 
     #[test]

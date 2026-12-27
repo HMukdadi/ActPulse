@@ -1,11 +1,13 @@
 use actions_monitor_lib::domain::accounts::{Account, Source};
 use actions_monitor_lib::domain::model::{Conclusion, Job, RunStatus};
 use actions_monitor_lib::github::client::GitHubClient;
-use actions_monitor_lib::domain::pulls::Verdict;
-use actions_monitor_lib::ports::{AccountApi, ApiError, PullSource, HistorySource, RunnerSource, UsageSource, RunControl, RunSource, TokenStore, WorkflowStarter};
+use actions_monitor_lib::domain::costs::{JobTime, System};
+use actions_monitor_lib::domain::merge::{Target, Way};
+use actions_monitor_lib::domain::pulls::{PullState, Verdict};
+use actions_monitor_lib::ports::{AccountApi, ApiError, Merger, PullSource, HistorySource, JobTimes, RunnerSource, UsageSource, RunControl, RunSource, TokenStore, WorkflowStarter};
 use serde_json::json;
 use std::sync::Arc;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 struct Token;
@@ -347,7 +349,7 @@ async fn a_missing_token_is_reported_with_the_reason_its_store_gives() {
 fn pull_json() -> serde_json::Value {
     json!([{
         "number": 12, "title": "Add login", "draft": true, "user": { "login": "sam" },
-        "head": { "sha": "abc123" }, "html_url": "https://github.com/me/app/pull/12",
+        "head": { "sha": "abc123" }, "base": { "ref": "main" }, "html_url": "https://github.com/me/app/pull/12",
         "updated_at": "2026-12-22T10:05:00Z"
     }])
 }
@@ -363,6 +365,7 @@ async fn open_pulls_are_read() {
     let p = &pulls[0];
     assert_eq!((p.repo.as_str(), p.number, p.title.as_str()), ("me/app", 12, "Add login"));
     assert_eq!((p.author.as_str(), p.draft, p.head_sha.as_str()), ("sam", true, "abc123"));
+    assert_eq!(p.base, "main");
     assert_eq!(p.url, "https://github.com/me/app/pull/12");
 }
 
@@ -439,14 +442,79 @@ async fn history_reads_pages_since_a_date_up_to_a_limit() {
 }
 
 #[tokio::test]
-async fn only_clean_is_clean() {
+async fn reads_the_state_of_a_pull() {
     for (state, clean) in [("clean", true), ("dirty", false), ("blocked", false), ("behind", false), ("unstable", false), ("unknown", false)] {
         let server = MockServer::start().await;
-        Mock::given(path("/repos/me/app/pulls/12"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "number": 12, "mergeable": null, "mergeable_state": state })))
-            .mount(&server).await;
-        assert_eq!(client(&server).is_clean("me/app", 12).await, Ok(clean), "{state}");
+        let body = json!({ "number": 12, "mergeable": null, "mergeable_state": state, "head": { "sha": "abc" }, "base": { "ref": "main" } });
+        Mock::given(path("/repos/me/app/pulls/12")).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+        let expected = PullState { clean, head_sha: "abc".into(), base: "main".into() };
+        assert_eq!(client(&server).state("me/app", 12).await, Ok(expected), "{state}");
     }
+}
+
+fn target() -> Target {
+    Target { repo: "me/app".into(), number: 12, sha: "abc".into(), base: "main".into() }
+}
+
+/// What a merge gives when GitHub answers this. It is sent exactly once.
+async fn merged(answer: ResponseTemplate) -> Result<(), ApiError> {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT")).and(path("/repos/me/app/pulls/12/merge"))
+        .and(body_json(json!({ "sha": "abc", "merge_method": "squash" })))
+        .respond_with(answer).expect(1).mount(&server).await;
+    client(&server).merge(&target(), Way::Squash).await
+}
+
+const PERHAPS: &str = "It may have been merged. Look on GitHub before you try again.";
+
+#[tokio::test]
+async fn merges_with_the_commit_and_the_way() {
+    assert_eq!(merged(ResponseTemplate::new(200).set_body_json(json!({ "merged": true }))).await, Ok(()));
+}
+
+#[tokio::test]
+async fn a_refused_merge_gives_githubs_words() {
+    for (status, words) in [(405, "Pull Request is not mergeable"), (409, "Head branch was modified. Review and try the merge again.")] {
+        let got = merged(ResponseTemplate::new(status).set_body_json(json!({ "message": words }))).await;
+        assert_eq!(got, Err(ApiError::Other(format!("GitHub refused: {words}"))));
+    }
+}
+
+#[tokio::test]
+async fn a_token_that_may_not_merge_is_refused() {
+    let body = json!({ "message": "Resource not accessible by personal access token" });
+    assert_eq!(merged(ResponseTemplate::new(403).set_body_json(body)).await, Err(ApiError::Forbidden));
+}
+
+#[tokio::test]
+async fn a_merge_without_a_clear_answer_may_have_happened() {
+    for status in [500, 502, 504] {
+        assert_eq!(merged(ResponseTemplate::new(status)).await, Err(ApiError::Other(PERHAPS.into())), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_merge_whose_connection_drops_may_have_happened() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    // Takes the request and hangs up.
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        tokio::io::AsyncReadExt::read(&mut socket, &mut [0; 1024]).await.unwrap();
+    });
+    let got = GitHubClient::new(address.clone(), Arc::new(Token)).merge(&target(), Way::Squash).await;
+    assert_eq!(got, Err(ApiError::Other(PERHAPS.into())));
+    server.await.unwrap();
+    // Nobody is there: then nothing was sent.
+    assert_eq!(GitHubClient::new(address, Arc::new(Token)).merge(&target(), Way::Squash).await, Err(ApiError::Offline));
+}
+
+#[tokio::test]
+async fn reads_the_way_a_repository_merges() {
+    let server = MockServer::start().await;
+    let body = json!({ "default_branch": "main", "allow_squash_merge": false, "allow_merge_commit": true, "allow_rebase_merge": true });
+    Mock::given(path("/repos/me/app")).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+    assert_eq!(client(&server).way("me/app").await, Ok(Way::Merge));
 }
 
 #[tokio::test]
@@ -460,4 +528,43 @@ async fn reads_the_runs_of_a_commit() {
         .mount(&server).await;
     let got = client(&server).runs_of("me/app", "abc123").await.unwrap();
     assert_eq!((got.len(), got[0].id, got[0].failed()), (1, 7, Some(false)));
+}
+
+#[tokio::test]
+async fn reads_the_tree_of_a_run() {
+    let server = MockServer::start().await;
+    let mut body = run_json();
+    body["workflow_runs"][0]["head_commit"]["tree_id"] = json!("t1");
+    Mock::given(path("/repos/me/app/actions/runs")).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+    assert_eq!(client(&server).runs("me/app").await.unwrap().data[0].tree, "t1");
+}
+
+#[tokio::test]
+async fn reads_every_attempts_job_times() {
+    let server = MockServer::start().await;
+    let job = |runner: u64, labels: &[&str], group: &str, start: &str, end: &str| json!({
+        "id": runner, "name": "test", "runner_id": runner, "labels": labels, "runner_group_name": group,
+        "started_at": format!("2026-12-22T{start}Z"), "completed_at": format!("2026-12-22T{end}Z")
+    });
+    let next = format!("<{}/repos/me/app/actions/runs/7/jobs?page=2>; rel=\"next\"", server.uri());
+    Mock::given(path("/repos/me/app/actions/runs/7/jobs")).and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "jobs": [
+            job(5, &["my-label"], "Default", "11:00:00", "11:01:00"),
+            job(6, &["self-hosted", "linux"], "Mine", "11:00:00", "11:02:00"),
+            { "id": 8, "name": "skipped", "runner_id": null, "labels": ["ubuntu-latest"], "started_at": "2026-12-22T11:00:00Z", "completed_at": "2026-12-22T11:05:00Z" },
+            { "id": 9, "name": "running", "runner_id": 9, "labels": ["ubuntu-latest"], "started_at": "2026-12-22T11:00:00Z", "completed_at": null }
+        ]})))
+        .with_priority(1).mount(&server).await;
+    // A job that passed is listed again, as it was, when only the failed ones ran again.
+    Mock::given(path("/repos/me/app/actions/runs/7/jobs")).and(query_param("filter", "all"))
+        .respond_with(ResponseTemplate::new(200).insert_header("link", next.as_str()).set_body_json(json!({ "jobs": [
+            job(1, &["ubuntu-latest"], "GitHub Actions", "10:00:00", "10:01:30"),
+            job(1, &["ubuntu-latest"], "GitHub Actions", "10:00:00", "10:01:30"),
+            job(2, &["windows-latest"], "GitHub Actions", "10:00:00", "10:00:10")
+        ]})))
+        .mount(&server).await;
+    let time = |secs, system, own| JobTime { secs, system, own };
+    assert_eq!(client(&server).job_times("me/app", 7).await.unwrap(), [
+        time(90, System::Linux, false), time(10, System::Windows, false), time(60, System::Other, true), time(120, System::Linux, true),
+    ]);
 }

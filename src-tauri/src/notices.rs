@@ -180,7 +180,7 @@ mod tests {
     fn ready_pull_requests_open_their_page() {
         let one = Pull {
             repo: "me/app".into(), number: 12, title: "Add login".into(), author: "sam".into(), draft: false,
-            head_sha: "abc".into(), url: String::new(), updated_at: now(),
+            head_sha: "abc".into(), base: "main".into(), url: String::new(), updated_at: now(),
         };
         let told = |found: &[Pull]| ready(found).map(|n| (n.title, n.body, n.open, n.rerun));
         assert_eq!(told(std::slice::from_ref(&one)), Some(("Ready to merge".into(), "app #12: Add login".into(), Link::Pulls, None)));

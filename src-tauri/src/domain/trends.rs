@@ -110,16 +110,43 @@ fn figures(runs: &[&Run]) -> Figures {
     }
 }
 
-/// Every repository's trends. One that refuses does not hide the others.
-pub async fn gather(
+/// Every repository's past runs, as far as they could be read.
+pub struct Histories {
+    pub found: Vec<(String, History)>,
+    pub old: Vec<Old>,
+    pub failed: Vec<RepoFailure>,
+    /// Some could not be asked because there was no connection.
+    pub offline: bool,
+}
+
+impl Histories {
+    /// Where the histories begin that had more runs than could be read.
+    pub fn partial(&self) -> Vec<Partial> {
+        let start = |(repo, history): &(String, History)| {
+            let from = history.runs.iter().map(|r| r.created_at).min().filter(|_| history.capped)?;
+            Some(Partial { repo: repo.clone(), from })
+        };
+        self.found.iter().filter_map(start).collect()
+    }
+}
+
+/// Every repository's trends.
+pub fn trends(histories: Histories, now: DateTime<Utc>) -> Trends {
+    let mut rows: Vec<Trend> = histories.found.iter().flat_map(|(repo, history)| trends_of(repo, &history.runs, now)).collect();
+    rows.sort_by(worst_first);
+    Trends { rows, partial: histories.partial(), old: histories.old, failed: histories.failed, offline: histories.offline }
+}
+
+/// Reads the histories that are not fresh. One that refuses does not hide the others.
+pub async fn histories(
     source: &dyn HistorySource,
     repos: &[String],
     owners: &HashMap<String, String>,
     now: DateTime<Utc>,
     kept: &mut Kept,
-) -> Trends {
+) -> Histories {
     let since = (now - Duration::days(DAYS)).date_naive();
-    let mut all = Trends { rows: Vec::new(), partial: Vec::new(), old: Vec::new(), failed: Vec::new(), offline: false };
+    let mut all = Histories { found: Vec::new(), old: Vec::new(), failed: Vec::new(), offline: false };
     let mut resting = Resting::new(owners);
     kept.retain(|repo, _| repos.iter().any(|r| r == repo));
     for repo in repos {
@@ -140,13 +167,8 @@ pub async fn gather(
                 answer.data
             }
         };
-        let Some(history) = history else { continue };
-        if let Some(from) = history.runs.iter().map(|r| r.created_at).min().filter(|_| history.capped) {
-            all.partial.push(Partial { repo: repo.clone(), from });
-        }
-        all.rows.extend(trends_of(repo, &history.runs, now));
+        all.found.extend(history.map(|history| (repo.clone(), history)));
     }
-    all.rows.sort_by(worst_first);
     all
 }
 
@@ -194,6 +216,10 @@ mod tests {
         let fine = Run { workflow_id: 2, workflow: "Lint".into(), ..made(1, Success, 1, 1) };
         let rows = trends_of("me/app", &[fine, made(2, Failure, 1, 1)], Utc::now());
         assert_eq!(rows.iter().map(|r| r.all.failure_rate).collect::<Vec<_>>(), [Some(100), Some(0)]);
+    }
+
+    async fn gather(source: &Counting, repos: &[String], owners: &HashMap<String, String>, now: DateTime<Utc>, kept: &mut Kept) -> Trends {
+        trends(histories(source, repos, owners, now, kept).await, now)
     }
 
     #[derive(Default)]

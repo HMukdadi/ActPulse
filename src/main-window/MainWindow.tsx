@@ -10,6 +10,7 @@ import { keyOf } from "./bulk";
 import { LogView } from "./LogView";
 import { Notices } from "./Notices";
 import { PullList } from "./PullList";
+import { useMerges } from "./useMerges";
 import { RunList } from "./RunList";
 import { RunWorkflow } from "./RunWorkflow";
 import { troubled } from "./troubled";
@@ -39,6 +40,7 @@ export function MainWindow({ onSettings, onAddRepos, onSignInAgain, onAsked, act
   const { snapshot, watched } = useMonitor();
   const now = useNow();
   const { pulls, error: pullsError, reload } = usePulls(active, watched);
+  const merging = useMerges(reload);
   const [choice, setChoice] = useState<ViewChoice>({ kind: "needs" });
   const [filter, setFilter] = useState<Filter>("all");
   const [sidebar, setSidebar] = useState(true);
@@ -65,7 +67,7 @@ export function MainWindow({ onSettings, onAddRepos, onSignInAgain, onAsked, act
     if (finding && search.current) { search.current.focus(); setFinding(false); }
   }, [finding, sidebar]);
 
-  const pick = (next: ViewChoice) => { setChoice(next); setFilter("all"); setLogs(null); setPicked(null); setStarting(null); setNote(""); setOpened(null); bulk.clear(); };
+  const pick = (next: ViewChoice) => { setChoice(next); setFilter("all"); setLogs(null); setPicked(null); setStarting(null); setNote(""); setOpened(null); bulk.clear(); merging.clear(); };
 
   // Shows what a clicked notification asked for, also when that was before this screen was ready.
   useEffect(() => {
@@ -154,6 +156,8 @@ export function MainWindow({ onSettings, onAddRepos, onSignInAgain, onAsked, act
           {!sidebar && onSettings && <button className="btn" onClick={onSettings}>Settings</button>}
         </header>
         {note && <p className="banner" role="status">{note}</p>}
+        {merging.merged && <p className="banner" role="status">{merging.merged}</p>}
+        {Object.entries(merging.refused).map(([key, why]) => <p className="banner" role="alert" key={key}>{why}</p>)}
         {bulk.result && <p className="banner" role="status">{bulk.result}</p>}
         {starting ? (
           <RunWorkflow key={starting} repo={starting} onClose={() => setStarting(null)} onStarted={setNote} />
@@ -162,7 +166,7 @@ export function MainWindow({ onSettings, onAddRepos, onSignInAgain, onAsked, act
         ) : (
           <div className="list" ref={list}>
             {snapshot && <Notices snapshot={snapshot} onSignInAgain={onSignInAgain} />}
-            {onPulls ? <PullList pulls={pulls} error={pullsError} snapshot={snapshot} watched={watched} now={now} />
+            {onPulls ? <PullList pulls={pulls} error={pullsError} snapshot={snapshot} watched={watched} now={now} merges={merging.merges} />
             : onInsights ? <Insights active={active} watched={watched} now={now} asked={refreshed} />
             : <>
             {picked && <BulkBar selected={selected} sending={bulk.sending} onSend={(action, targets) => void bulk.send(action, targets)} />}

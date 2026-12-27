@@ -6,7 +6,8 @@ export type Checks = "passed" | "failed" | "running" | "none";
 export function checksOf(headSha: string, runs: Run[]): Checks {
   const latest = new Map<string, Run>();
   for (const run of runs) {
-    if (run.headSha !== headSha) continue;
+    // A skipped run checked nothing, so it does not replace one that did.
+    if (run.headSha !== headSha || run.conclusion === "skipped") continue;
     // A push and a pull request run of one workflow are separate checks.
     const check = `${run.workflowId} ${run.event}`;
     const kept = latest.get(check);

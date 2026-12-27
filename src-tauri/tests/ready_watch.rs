@@ -1,6 +1,6 @@
 use actions_monitor_lib::domain::link::Link;
 use actions_monitor_lib::domain::model::*;
-use actions_monitor_lib::domain::pulls::{Pull, Review, Verdict};
+use actions_monitor_lib::domain::pulls::{Pull, PullState, Review, Verdict};
 use actions_monitor_lib::domain::settings::Settings;
 use actions_monitor_lib::ports::*;
 use actions_monitor_lib::ready_watch::ReadyWatch;
@@ -26,7 +26,7 @@ fn entry(number: u64) -> Entry {
     Entry {
         pull: Pull {
             repo: "me/app".into(), number, title: "Add login".into(), author: "sam".into(), draft: false,
-            head_sha: format!("sha{number}"), url: String::new(), updated_at: noon(),
+            head_sha: format!("sha{number}"), base: "main".into(), url: String::new(), updated_at: noon(),
         },
         clean: Ok(true),
         reviews: Vec::new(),
@@ -59,14 +59,15 @@ impl PullSource for GitHub {
     async fn reviews(&self, _: &str, number: u64) -> Result<Vec<Review>, ApiError> {
         Ok(self.find(|p| p.number == number).reviews)
     }
-    async fn is_clean(&self, _: &str, number: u64) -> Result<bool, ApiError> {
-        self.find(|p| p.number == number).clean
+    async fn state(&self, _: &str, number: u64) -> Result<PullState, ApiError> {
+        let Entry { pull, clean, .. } = self.find(|p| p.number == number);
+        Ok(PullState { clean: clean?, head_sha: pull.head_sha, base: pull.base })
     }
     async fn runs_of(&self, repo: &str, sha: &str) -> Result<Vec<Run>, ApiError> {
         Ok(self.find(|p| p.head_sha == sha).runs.into_iter().map(|conclusion| Run {
             id: 1, attempt: 1, repo: repo.into(), workflow_id: 1, workflow: "CI".into(), branch: "dev".into(),
             status: if conclusion.is_some() { RunStatus::Completed } else { RunStatus::InProgress }, conclusion,
-            commit_message: String::new(), head_sha: sha.into(), event: String::new(), actor: String::new(), url: String::new(),
+            commit_message: String::new(), head_sha: sha.into(), tree: String::new(), event: String::new(), actor: String::new(), url: String::new(),
             created_at: noon(), started_at: noon(), updated_at: noon(),
         }).collect())
     }
@@ -212,4 +213,26 @@ async fn only_the_newest_twenty_are_looked_at() {
     let w = World::new((1..=30).map(|n| Entry { clean: Ok(false), ..entry(n) }).collect());
     w.check().await;
     assert_eq!(*w.github.asked.lock().unwrap(), 20);
+}
+
+#[tokio::test]
+async fn a_full_list_does_not_forget() {
+    let w = World::new(vec![entry(1)]);
+    assert_eq!(w.check().await, [READY]);
+    // Fifty newer ones push it off the list that GitHub gives.
+    let newer: Vec<Entry> = (2..=51).map(|n| Entry { clean: Ok(false), ..entry(n) }).collect();
+    *w.github.open.lock().unwrap() = newer.clone();
+    assert!(w.check().await.is_empty());
+    assert!(!w.watch.is_ready(&entry(1).pull));
+    *w.github.open.lock().unwrap() = [vec![entry(1)], newer[..49].to_vec()].concat();
+    assert!(w.check().await.is_empty() && w.marked());
+}
+
+#[tokio::test]
+async fn one_that_closed_is_forgotten() {
+    let w = World::new(vec![entry(1)]);
+    w.check().await;
+    w.github.open.lock().unwrap().clear();
+    w.check().await;
+    assert!(w.settings.load().told_ready.is_empty());
 }

@@ -72,11 +72,23 @@ export interface PullRow {
   author: string;
   draft: boolean;
   headSha: string;
+  /** The branch it goes into. */
+  base: string;
   url: string;
   updatedAt: string;
   review: "approved" | "changesRequested" | "notReviewed";
   /** It could be merged at the last look. */
   ready: boolean;
+}
+
+/** As one commit, with a merge commit, or by adding its commits. */
+export type MergeWay = "squash" | "merge" | "rebase";
+
+export interface MergeTarget {
+  repo: string;
+  number: number;
+  sha: string;
+  base: string;
 }
 
 /** The open pull requests, and the repositories that could not be read. */
@@ -139,6 +151,20 @@ export interface Trends {
   offline: boolean;
   old: Old[];
   rows: { repo: string; workflow: string; all: Figures; recent: Figures; earlier: Figures }[];
+  partial: { repo: string; from: string }[];
+  failed: { repo: string; reason: string }[];
+}
+
+/** This month's costs, worked out from job times. */
+export interface Costs {
+  offline: boolean;
+  old: Old[];
+  /** `cents` is null when GitHub gives no price. */
+  rows: { repo: string; workflow: string; runs: number; minutes: number; cents: number | null }[];
+  /** Runs that tested files which had passed before. */
+  again: { runs: number; minutes: number; cents: number | null };
+  /** Ended runs whose job times have not been read. */
+  uncounted: number;
   partial: { repo: string; from: string }[];
   failed: { repo: string; reason: string }[];
 }

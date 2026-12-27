@@ -23,3 +23,6 @@ test("only cancelled or skipped is none", () => {
 test("no run on this commit is none", () => {
   expect(of(run({ headSha: "old" }))).toBe("none");
 });
+test("a later skipped run does not hide a failed one", () => {
+  expect(of(run({ conclusion: "failure", startedAt: minutesAgo(9) }), run({ conclusion: "skipped", startedAt: minutesAgo(1) }))).toBe("failed");
+});

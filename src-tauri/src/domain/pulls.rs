@@ -4,6 +4,9 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::HashMap;
 
+/// Most pull requests read for one repository. A list this long may leave some out.
+pub const LISTED: usize = 50;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pull {
@@ -15,8 +18,19 @@ pub struct Pull {
     pub draft: bool,
     /// The commit the checks ran on.
     pub head_sha: String,
+    /// The branch it goes into.
+    pub base: String,
     pub url: String,
     pub updated_at: DateTime<Utc>,
+}
+
+/// What GitHub says about one pull request now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullState {
+    /// GitHub sees nothing in the way of merging it.
+    pub clean: bool,
+    pub head_sha: String,
+    pub base: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,14 +162,14 @@ mod tests {
             }
             let hour = if repo == "me/old" { 1 } else { 2 };
             Ok(vec![Pull {
-                repo: repo.into(), number: 1, title: "t".into(), author: "a".into(), draft: false, head_sha: "abc".into(),
+                repo: repo.into(), number: 1, title: "t".into(), author: "a".into(), draft: false, head_sha: "abc".into(), base: "main".into(),
                 url: String::new(), updated_at: now() + chrono::Duration::hours(hour),
             }])
         }
         async fn reviews(&self, _: &str, _: u64) -> Result<Vec<Review>, ApiError> {
             Ok(Vec::new())
         }
-        async fn is_clean(&self, _: &str, _: u64) -> Result<bool, ApiError> {
+        async fn state(&self, _: &str, _: u64) -> Result<PullState, ApiError> {
             unreachable!()
         }
         async fn runs_of(&self, _: &str, _: &str) -> Result<Vec<crate::domain::model::Run>, ApiError> {

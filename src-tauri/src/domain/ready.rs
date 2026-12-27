@@ -21,11 +21,11 @@ pub fn untold(ready: &[Pull], told: &mut HashSet<PullKey>, mutes: &Mutes, quiet:
     ready.iter().filter(|p| !quiet && !mutes.repos.contains(&p.repo)).filter(|p| told.insert(key(p))).cloned().collect()
 }
 
-/// Forgets pull requests that are closed or have a newer commit, in repositories that answered,
-/// and unwatched repositories.
-pub fn prune(told: &mut HashSet<PullKey>, watched: &[String], answered: &[String], open: &[Pull]) {
+/// Forgets pull requests that are closed or have a newer commit, in repositories that gave their
+/// whole list, and unwatched repositories.
+pub fn prune(told: &mut HashSet<PullKey>, watched: &[String], whole: &[String], open: &[Pull]) {
     let open: HashSet<PullKey> = open.iter().map(key).collect();
-    told.retain(|key| watched.contains(&key.0) && (!answered.contains(&key.0) || open.contains(key)));
+    told.retain(|key| watched.contains(&key.0) && (!whole.contains(&key.0) || open.contains(key)));
 }
 
 #[cfg(test)]
@@ -36,7 +36,7 @@ mod tests {
     fn pull(repo: &str, number: u64, sha: &str) -> Pull {
         Pull {
             repo: repo.into(), number, title: "Add login".into(), author: "sam".into(), draft: false,
-            head_sha: sha.into(), url: String::new(), updated_at: now(),
+            head_sha: sha.into(), base: "main".into(), url: String::new(), updated_at: now(),
         }
     }
     fn numbers(pulls: Vec<Pull>) -> Vec<u64> {

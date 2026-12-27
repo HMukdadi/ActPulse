@@ -1,7 +1,8 @@
 //! Shapes of GitHub's JSON, and how they become domain types.
+use crate::domain::costs::{JobTime, System};
 use crate::domain::accounts::RepoAccess;
 use crate::domain::model::{Conclusion, Job, Run, RunStatus};
-use crate::domain::pulls::{Pull, Review, Verdict};
+use crate::domain::pulls::{Pull, PullState, Review, Verdict};
 use crate::domain::runners::Runner;
 use crate::domain::usage::UsageItem;
 use crate::ports::Workflow;
@@ -42,6 +43,7 @@ struct FullName {
 #[derive(Deserialize)]
 struct Commit {
     message: String,
+    tree_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -76,7 +78,7 @@ impl RunDto {
         {
             branch = format!("{owner}:{branch}");
         }
-        let commit = self.head_commit.map(|c| c.message).unwrap_or_default();
+        let (commit, tree) = self.head_commit.map(|c| (c.message, c.tree_id.unwrap_or_default())).unwrap_or_default();
         Run {
             id: self.id,
             attempt: self.run_attempt.unwrap_or(1),
@@ -85,6 +87,7 @@ impl RunDto {
             workflow: self.name.unwrap_or_default(),
             branch,
             head_sha: self.head_sha.unwrap_or_default(),
+            tree,
             event: self.event.unwrap_or_default(),
             status,
             conclusion: self.conclusion.as_deref().map(conclusion),
@@ -102,12 +105,14 @@ impl RunDto {
 #[derive(Deserialize)]
 pub struct Mergeable {
     mergeable_state: Option<String>,
+    head: Head,
+    base: Base,
 }
 
-impl Mergeable {
-    /// "unknown" while GitHub is still working it out.
-    pub fn is_clean(&self) -> bool {
-        self.mergeable_state.as_deref() == Some("clean")
+impl From<Mergeable> for PullState {
+    fn from(dto: Mergeable) -> Self {
+        // "unknown" while GitHub is still working it out.
+        PullState { clean: dto.mergeable_state.as_deref() == Some("clean"), head_sha: dto.head.sha, base: dto.base.name }
     }
 }
 
@@ -118,6 +123,7 @@ pub struct PullDto {
     draft: Option<bool>,
     user: Option<Actor>,
     head: Head,
+    base: Base,
     html_url: String,
     updated_at: DateTime<Utc>,
 }
@@ -125,6 +131,12 @@ pub struct PullDto {
 #[derive(Deserialize)]
 struct Head {
     sha: String,
+}
+
+#[derive(Deserialize)]
+struct Base {
+    #[serde(rename = "ref")]
+    name: String,
 }
 
 impl PullDto {
@@ -136,6 +148,7 @@ impl PullDto {
             author: self.user.map(|u| u.login).unwrap_or_default(),
             draft: self.draft.unwrap_or(false),
             head_sha: self.head.sha,
+            base: self.base.name,
             url: self.html_url,
             updated_at: self.updated_at,
         }
@@ -242,6 +255,9 @@ impl From<Repo> for RepoAccess {
 #[derive(Deserialize)]
 pub struct RepoDetails {
     pub default_branch: String,
+    pub allow_squash_merge: Option<bool>,
+    pub allow_merge_commit: Option<bool>,
+    pub allow_rebase_merge: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -300,6 +316,26 @@ pub struct JobDto {
     runner_id: Option<u64>,
     #[serde(default)]
     steps: Vec<Step>,
+    #[serde(default)]
+    labels: Vec<String>,
+    runner_group_name: Option<String>,
+    started_at: Option<DateTime<Utc>>,
+    completed_at: Option<DateTime<Utc>>,
+}
+
+impl JobDto {
+    /// The same for a job listed again, as it was, with a later attempt.
+    pub fn mark(&self) -> (String, Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        (self.name.clone(), self.started_at, self.completed_at)
+    }
+
+    /// None when no machine took it, or it has not ended.
+    pub fn time(&self) -> Option<JobTime> {
+        self.runner_id.filter(|id| *id != 0)?;
+        // GitHub's machines are never in "Default", where a user's own are unless they are moved.
+        let own = self.labels.iter().any(|l| l.eq_ignore_ascii_case("self-hosted")) || self.runner_group_name.as_deref() == Some("Default");
+        Some(JobTime { secs: (self.completed_at? - self.started_at?).num_seconds(), system: System::of(&self.labels), own })
+    }
 }
 
 #[derive(Deserialize)]

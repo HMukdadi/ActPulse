@@ -1,5 +1,6 @@
 //! Settings kept as a JSON file.
 use crate::domain::settings::Settings;
+use crate::files::write_whole;
 use crate::ports::SettingsStore;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -8,7 +9,7 @@ pub struct JsonSettings {
     path: PathBuf,
     writing: Mutex<()>,
     /// The last settings read, for when the file is locked or cannot be opened.
-    last: Mutex<Settings>,
+    last: Mutex<Option<Settings>>,
     /// Remembered changes that could not be written yet, with everything else.
     unsaved: Mutex<Option<Settings>>,
 }
@@ -36,31 +37,33 @@ impl JsonSettings {
     /// `keep`: hold on to the change when it cannot be written.
     fn change(&self, change: &mut dyn FnMut(&mut Settings), keep: bool) -> anyhow::Result<()> {
         let _writing = self.writing.lock().unwrap();
-        // Never writes over a file it could not read.
-        let read = self.read()?;
-        let mut settings = self.unsaved.lock().unwrap().clone().unwrap_or(read);
+        let unsaved = self.unsaved.lock().unwrap().clone();
+        // Never writes over a file it could not read; the change then waits for the next one.
+        let (mut settings, blocked) = match self.read() {
+            Ok(read) => (unsaved.unwrap_or(read), None),
+            Err(error) => match unsaved.or_else(|| self.last.lock().unwrap().clone()) {
+                Some(known) => (known, Some(error)),
+                None => return Err(error.into()),
+            },
+        };
         change(&mut settings);
-        let written = self.write(&settings);
+        let written = match blocked {
+            Some(error) => Err(error.into()),
+            None => self.write(&settings),
+        };
         if written.is_ok() {
             *self.unsaved.lock().unwrap() = None;
         } else if keep {
             *self.unsaved.lock().unwrap() = Some(settings.clone());
         }
         if written.is_ok() || keep {
-            *self.last.lock().unwrap() = settings;
+            *self.last.lock().unwrap() = Some(settings);
         }
         written
     }
 
     fn write(&self, settings: &Settings) -> anyhow::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // Write beside the file, then swap, so a crash cannot leave half a file.
-        let temp = self.path.with_extension("json.tmp");
-        std::fs::write(&temp, serde_json::to_vec_pretty(settings)?)?;
-        std::fs::rename(temp, &self.path)?;
-        Ok(())
+        Ok(write_whole(&self.path, &serde_json::to_vec_pretty(settings)?)?)
     }
 }
 
@@ -71,10 +74,10 @@ impl SettingsStore for JsonSettings {
         }
         match self.read() {
             Ok(settings) => {
-                *self.last.lock().unwrap() = settings.clone();
+                *self.last.lock().unwrap() = Some(settings.clone());
                 settings
             }
-            Err(_) => self.last.lock().unwrap().clone(),
+            Err(_) => self.last.lock().unwrap().clone().unwrap_or_default(),
         }
     }
 
@@ -128,8 +131,36 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert_eq!(store.load().watched, ["me/app"]);
         assert!(store.update(&mut |s| s.autostart = true).is_err());
-        store.remember(&mut |s| s.autostart = true);
         assert!(path.is_dir() && !store.load().autostart);
+    }
+
+    #[test]
+    fn what_was_told_is_kept_while_the_file_cannot_be_read() {
+        let (dir, store) = store();
+        store.update(&mut |s| s.watched = vec!["me/app".into()]).unwrap();
+        store.load();
+        let path = dir.path().join("sub").join("settings.json");
+        let aside = path.with_extension("aside");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        store.remember(&mut |s| s.next_account = 7);
+        assert_eq!((store.load().next_account, store.load().watched), (7, vec!["me/app".to_string()]));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        store.remember(&mut |s| s.signed_out = true);
+        let again = JsonSettings::new(path).load();
+        assert_eq!((again.next_account, again.signed_out, again.watched), (7, true, vec!["me/app".to_string()]));
+    }
+
+    #[test]
+    fn nothing_is_kept_on_top_of_a_file_never_read() {
+        let (dir, store) = store();
+        let path = dir.path().join("sub").join("settings.json");
+        std::fs::create_dir_all(&path).unwrap();
+        store.remember(&mut |s| s.next_account = 7);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&Settings { watched: vec!["me/app".into()], ..Settings::default() }).unwrap()).unwrap();
+        assert_eq!((store.load().next_account, store.load().watched), (Settings::default().next_account, vec!["me/app".to_string()]));
     }
 
     /// A folder where the new file is first written stops every write.

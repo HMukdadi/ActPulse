@@ -1,5 +1,5 @@
 //! Watches the open pull requests for the moment they can be merged.
-use crate::domain::pulls::{review_of, Pull, ReviewState};
+use crate::domain::pulls::{review_of, Pull, ReviewState, LISTED};
 use crate::domain::quiet::silence;
 use crate::domain::ready::{checked, key, prune, untold, PullKey};
 use crate::domain::resting::Resting;
@@ -35,7 +35,7 @@ impl ReadyWatch {
         let settings = self.settings.load();
         let before = self.marks.lock().unwrap().clone();
         let mut resting = Resting::new(&settings.owners);
-        let (mut answered, mut open, mut ready) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut answered, mut whole, mut open, mut ready) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut marks: HashSet<PullKey> = HashSet::new();
         for repo in &settings.watched {
             if resting.why(repo).is_some() {
@@ -58,6 +58,10 @@ impl ReadyWatch {
                 }
             }
             answered.push(repo.clone());
+            // One missing from a full list may still be open.
+            if pulls.len() < LISTED {
+                whole.push(repo.clone());
+            }
             open.extend(pulls);
         }
         marks.extend(before.into_iter().filter(|(repo, ..)| settings.watched.contains(repo) && !answered.contains(repo)));
@@ -67,7 +71,7 @@ impl ReadyWatch {
         let settings = self.settings.load();
         let quiet = silence(settings.quiet.as_ref(), settings.paused_until, self.clock.now(), self.clock.local_time()).is_some();
         let mut told = settings.told_ready.clone();
-        prune(&mut told, &settings.watched, &answered, &open);
+        prune(&mut told, &settings.watched, &whole, &open);
         let new = untold(&ready, &mut told, &settings.mutes, quiet);
         if told != settings.told_ready {
             self.settings.remember(&mut |s| s.told_ready = told.clone());
@@ -80,7 +84,7 @@ impl ReadyWatch {
     /// `marked`: the runs of its commit had passed before. GitHub no longer calls it clean when
     /// one is run again.
     async fn look(&self, pull: &Pull, marked: bool) -> Result<bool, ApiError> {
-        Ok(self.pulls.is_clean(&pull.repo, pull.number).await?
+        Ok(self.pulls.state(&pull.repo, pull.number).await?.clean
             && review_of(&self.pulls.reviews(&pull.repo, pull.number).await?) != ReviewState::ChangesRequested
             && (marked || checked(&self.pulls.runs_of(&pull.repo, &pull.head_sha).await?)))
     }

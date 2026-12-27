@@ -158,7 +158,7 @@ impl Snapshot {
     }
 }
 
-/// Most failures looked into before telling of them, newest first.
+/// Most failures looked into at a time, newest first.
 const LOOKS: usize = 30;
 
 pub struct Engine {
@@ -319,24 +319,34 @@ impl Engine {
         fetch
     }
 
-    /// Looks up why the runs that need you failed. True when anything was added.
+    /// Looks up why runs failed, those that need you first. True when anything was added.
     pub async fn add_failed_steps(&self, snapshot: &mut Snapshot) -> bool {
         let mut cache = self.cache.lock().await;
         let mut added = false;
-        for view in snapshot.runs.iter_mut().filter(|v| v.needs_you) {
-            let key = view.run.key();
+        let mut resting = Resting::new(&snapshot.owners);
+        let mut unknown: Vec<&mut RunView> = snapshot
+            .runs
+            .iter_mut()
+            .filter(|v| (v.needs_you || v.run.failed() == Some(true)) && !cache.looks.contains_key(&v.run.key()))
+            .collect();
+        // They are sorted by time already.
+        unknown.sort_by_key(|v| !v.needs_you);
+        for view in unknown.into_iter().take(LOOKS) {
             let troubled = snapshot
                 .owners
                 .get(&view.run.repo)
                 .and_then(|id| cache.health.get(id))
                 .is_some_and(|health| health.problem.is_some());
-            if cache.looks.contains_key(&key) || troubled || snapshot.connection != Connection::Ok {
+            if troubled || snapshot.connection != Connection::Ok || resting.why(&view.run.repo).is_some() {
                 continue;
             }
-            if let Ok(look) = self.look(&view.run, &mut cache).await {
-                view.refused = look.refusal();
-                view.failed_step = look.failed_step;
-                added |= view.failed_step.is_some() || view.refused.is_some();
+            match self.look(&view.run, &mut cache).await {
+                Ok(look) => {
+                    view.refused = look.refusal();
+                    view.failed_step = look.failed_step.filter(|_| view.needs_you);
+                    added |= view.failed_step.is_some() || view.refused.is_some();
+                }
+                Err(error) => resting.note(&view.run.repo, &error),
             }
         }
         added

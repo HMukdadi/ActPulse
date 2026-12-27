@@ -1,8 +1,10 @@
 //! Everything the app needs from the outside world.
 use crate::domain::accounts::{Account, RepoAccess};
+use crate::domain::costs::{JobTime, Spent};
 use crate::domain::link::Link;
+use crate::domain::merge::{Target, Way};
 use crate::domain::model::{Job, Run, RunKey};
-use crate::domain::pulls::{Pull, Review};
+use crate::domain::pulls::{Pull, PullState, Review};
 use crate::domain::runners::Runner;
 use crate::domain::usage::UsageItem;
 use crate::domain::settings::Settings;
@@ -83,10 +85,18 @@ pub trait PullSource: Send + Sync {
     async fn open_pulls(&self, repo: &str) -> Result<Vec<Pull>, ApiError>;
     /// Oldest first.
     async fn reviews(&self, repo: &str, number: u64) -> Result<Vec<Review>, ApiError>;
-    /// Whether GitHub sees nothing in the way of merging it.
-    async fn is_clean(&self, repo: &str, number: u64) -> Result<bool, ApiError>;
+    async fn state(&self, repo: &str, number: u64) -> Result<PullState, ApiError>;
     /// The runs of one commit.
     async fn runs_of(&self, repo: &str, sha: &str) -> Result<Vec<Run>, ApiError>;
+}
+
+/// Merges a pull request, whatever its checks say: `Merging` looks at those first.
+#[async_trait]
+pub trait Merger: Send + Sync {
+    /// The way the repository merges.
+    async fn way(&self, repo: &str) -> Result<Way, ApiError>;
+    /// Refused when its newest commit is another one.
+    async fn merge(&self, target: &Target, way: Way) -> Result<(), ApiError>;
 }
 
 /// What GitHub bills an account for.
@@ -107,6 +117,19 @@ pub trait RunnerSource: Send + Sync {
 pub trait HistorySource: Send + Sync {
     /// Runs created on that day or later, newest first.
     async fn history(&self, repo: &str, since: NaiveDate) -> Result<History, ApiError>;
+}
+
+/// How long jobs took.
+#[async_trait]
+pub trait JobTimes: Send + Sync {
+    /// Those of every attempt of a run that a machine took.
+    async fn job_times(&self, repo: &str, run_id: u64) -> Result<Vec<JobTime>, ApiError>;
+}
+
+/// Keeps the minutes of runs, so that they are read once.
+pub trait CostStore: Send + Sync {
+    fn load(&self) -> Vec<(RunKey, Spent)>;
+    fn save(&self, all: &[(RunKey, Spent)]);
 }
 
 /// What one token says about itself.

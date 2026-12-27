@@ -34,6 +34,9 @@ pub struct Run {
     pub branch: String,
     /// The commit it ran on.
     pub head_sha: String,
+    /// The files of that commit: two commits with the same files share it. Empty when unknown.
+    #[serde(skip)]
+    pub tree: String,
     /// What started it, such as `push` or `pull_request`.
     pub event: String,
     pub status: RunStatus,
@@ -85,6 +88,7 @@ pub mod sample {
             workflow: "CI".into(),
             branch: "main".into(),
             head_sha: String::new(),
+            tree: String::new(),
             event: "push".into(),
             status: RunStatus::Completed,
             conclusion: Some(conclusion),
